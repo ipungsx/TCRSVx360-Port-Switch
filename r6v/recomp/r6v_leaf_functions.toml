@@ -1,0 +1,8 @@
+# Leaf functions and thunks with no .pdata entry that ReXGlue's analysis left in gaps between
+# functions (vtable thunks, single-blr stubs, static initializers, SEH funclets).
+#
+# Generate this file from your first codegen pass and decrypted .text dump:
+#   REX_DUMP_SECTIONS=r6v/out/sections r6v/tools/codegen.sh game/default.xex
+#   python3 r6v/tools/find_gap_functions.py r6v/recomp/generated/default \
+#       r6v/out/sections/.text.bin <text_base_hex> > r6v/recomp/r6v_leaf_functions.toml
+[functions]

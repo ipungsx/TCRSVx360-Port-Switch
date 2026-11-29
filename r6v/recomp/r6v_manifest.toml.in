@@ -1,0 +1,12 @@
+# ReXGlue v0.10.0 manifest for Tom Clancy's Rainbow Six: Vegas (Xbox 360, retail default.xex).
+# r6v/tools/codegen.sh fills in @XEX@ and @GAME@ relative to this directory.
+
+[project]
+name = "r6v"
+sdk_version = "0.10.0"
+game_root = "@GAME@"
+
+[entrypoint]
+file_path = "@XEX@"
+out_directory_path = "generated/default"
+includes = ["r6v_functions.toml", "r6v_leaf_functions.toml"]

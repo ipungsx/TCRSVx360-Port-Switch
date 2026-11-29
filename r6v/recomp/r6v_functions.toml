@@ -1,0 +1,10 @@
+# Build-specific CRT and gap-function overrides for your retail Rainbow Six: Vegas default.xex.
+#
+# Populate setjmp_address and longjmp_address once located in your default.xex (Uncomment and set
+# the verified guest virtual addresses from ReXGlue / IDA / Ghidra):
+#
+# setjmp_address = 0x82XXXXXX
+# longjmp_address = 0x82XXXXXX
+#
+# Add any functions missed by ReXGlue's first codegen pass (e.g. from UnresolvedCall diagnostics):
+[functions]
