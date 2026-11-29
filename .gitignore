@@ -16,6 +16,7 @@ shaders_dump/
 
 # --- Generated from the game --------------------------------------------------
 generated/
+r6v/recomp/r6v_manifest.toml
 
 # --- Build output -------------------------------------------------------------
 out/

@@ -88,7 +88,11 @@ def main():
             print(f"  {n} ({length // 1048576} MB)")
     xex = os.path.join(a.out, "default.xex")
     digest = hashlib.sha256(open(xex, "rb").read()).hexdigest()
+    expected = "ded7a3844267eb7790e90e0dea7bb4623418c9d9fdc7ace5dcb25f4fe6ad9eea"
     print(f"default.xex sha256: {digest}")
+    if digest != expected:
+        print(f"warning: default.xex sha256 {digest[:16]}... differs from verified retail build "
+              f"({expected[:16]}..., Title ID 555307D6 v0.0.0.1). Re-run r6v/tools/codegen.sh for your copy.")
     print(f"Ready: {a.out} ({len(files)} files). Copy it to sdmc:/switch/r6v-nx/game/")
 
 

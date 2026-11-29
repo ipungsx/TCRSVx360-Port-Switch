@@ -1,10 +1,22 @@
-# Build-specific CRT and gap-function overrides for your retail Rainbow Six: Vegas default.xex.
+# Retail Rainbow Six: Vegas (Xbox 360, Title ID 555307D6, Media ID 5CB271BD, Version 0.0.0.1,
+# 2006-11-05, default.xex SHA-256 ded7a3844267eb7790e90e0dea7bb4623418c9d9fdc7ace5dcb25f4fe6ad9eea).
 #
-# Populate setjmp_address and longjmp_address once located in your default.xex (Uncomment and set
-# the verified guest virtual addresses from ReXGlue / IDA / Ghidra):
-#
-# setjmp_address = 0x82XXXXXX
-# longjmp_address = 0x82XXXXXX
-#
-# Add any functions missed by ReXGlue's first codegen pass (e.g. from UnresolvedCall diagnostics):
+# CRT setjmp/longjmp, replaced by the runtime's ppc_setjmp/ppc_longjmp.
+setjmp_address = 0x82F95570
+longjmp_address = 0x82F95200
+
+# Functions missed by ReXGlue's initial analysis (resolved from the 13 UnresolvedCall errors of Pass 1).
 [functions]
+0x8249C5C0 = { size = 0x8 }
+0x828EC3F8 = { size = 0x4 }
+0x82E263A0 = { size = 0xAC }
+0x82F29020 = { size = 0x14 }
+0x830F32C0 = { size = 0x28 }
+0x830FA050 = { size = 0x8 }
+0x830FA9D8 = { size = 0x4 }
+0x832274B0 = { size = 0x10 }
+0x832274C0 = { size = 0x10 }
+0x832274D0 = { size = 0x10 }
+0x83310670 = { size = 0x10 }
+0x83310680 = { size = 0x10 }
+0x8334C4F0 = { size = 0x18 }

@@ -23,6 +23,7 @@ set(R6V_SOURCES
     src/r6v_shader_dump.cpp
     src/r6v_shaders.cpp
     src/r6v_menu.cpp
+    src/r6v_stubs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../shaders/ds_shader_library.cpp
 )
 if(REXGLUE_SWITCH_DEKO3D)
@@ -51,11 +52,9 @@ if(NOT R6V_COMMIT)
 endif()
 target_compile_definitions(r6v PRIVATE R6V_VERSION="${R6V_VERSION}" R6V_COMMIT="${R6V_COMMIT}")
 
-# Optional XDK shader-creation hook addresses (guest VAs from your default.xex).
-# Leave empty until located in the recompiled output; when set, r6v_shader_dump.cpp hooks
-# D3DDevice_CreateVertexShader and D3DDevice_CreatePixelShader to dump and identify containers.
-set(R6V_HOOK_CREATE_VERTEX_SHADER "" CACHE STRING "Guest symbol name for D3DDevice_CreateVertexShader (e.g. sub_82XXXXXX)")
-set(R6V_HOOK_CREATE_PIXEL_SHADER "" CACHE STRING "Guest symbol name for D3DDevice_CreatePixelShader (e.g. sub_82XXXXXX)")
+# XDK shader-creation hook symbols (verified on retail default.xex, Title ID 555307D6, v0.0.0.1).
+set(R6V_HOOK_CREATE_VERTEX_SHADER "sub_823997E8" CACHE STRING "Guest symbol name for D3DDevice_CreateVertexShader")
+set(R6V_HOOK_CREATE_PIXEL_SHADER "sub_823996F0" CACHE STRING "Guest symbol name for D3DDevice_CreatePixelShader")
 if(R6V_HOOK_CREATE_VERTEX_SHADER)
     target_compile_definitions(r6v PRIVATE R6V_HOOK_CREATE_VERTEX_SHADER=${R6V_HOOK_CREATE_VERTEX_SHADER})
 endif()
