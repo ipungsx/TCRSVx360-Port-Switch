@@ -124,6 +124,11 @@ uint2 getTexture2DDimensions(Texture2D<float4> texture)
 
 // The helpers take the register's texture and sampler (the translator's NAME_Texture2DDescriptorIndex and
 // NAME_SamplerDescriptorIndex are those objects).
+float4 tfetch1D(Texture2D<float4> texture, SamplerState samplerState, float texCoord)
+{
+    return texture.Sample(samplerState, float2(texCoord, 0.5));
+}
+
 float4 tfetch2D(Texture2D<float4> texture, SamplerState samplerState, float2 texCoord, float2 offset, float2 invSize)
 {
     float2 desplazamiento;

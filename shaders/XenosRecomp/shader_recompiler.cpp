@@ -1191,6 +1191,7 @@ void ShaderRecompiler::printDeko3dConstants(const ConstantTableContainer* consta
             println("#define {0}_SamplerDescriptorIndex {0}_Muestreo", constantName);
             if (strcmp(dimension, "2D") == 0)
             {
+                println("#define {0}_Texture1DDescriptorIndex {0}_Textura", constantName);
                 // tfetch2DSombraMin's pair arrives in the 3D index word of the same register.
                 println("[[vk::binding({}, 0)]] Texture2D<float4> {}_Pareja;", 16 + reg, constantName);
                 println("#define {0}_Texture3DDescriptorIndex {0}_Pareja", constantName);
@@ -1328,6 +1329,11 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
         if (boolConstants.find(cfIdx) == boolConstants.end())
             println("\t#define b{} (1 << {})", cfIdx, b + (isPixelShader ? 16 : 0));
     }
+
+    // Fallback loop count constants (SQ_LOOP_CONST 0..15 VS, 16..31 PS) for deko3d builds where
+    // SQ_LOOP_CONST is not yet plumbed to the shader UBO.
+    for (uint32_t lc = 0; lc < 32; ++lc)
+        println("\tstatic const int4 i{} = int4(1, 0, 1, 0);", lc);
 
     out += '\n';
 
