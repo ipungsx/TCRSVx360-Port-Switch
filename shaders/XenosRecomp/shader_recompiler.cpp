@@ -1320,6 +1320,15 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
         }
     }
 
+    // Fallback defines for bool constants referenced directly in microcode (b0..b15 VS, b128..b143 PS)
+    // when omitted from the shader's DX9 constant table (common in Unreal Engine 3 cooked shaders).
+    for (uint32_t b = 0; b < 16; ++b)
+    {
+        const uint32_t cfIdx = b + (isPixelShader ? 128 : 0);
+        if (boolConstants.find(cfIdx) == boolConstants.end())
+            println("\t#define b{} (1 << {})", cfIdx, b + (isPixelShader ? 16 : 0));
+    }
+
     out += '\n';
 
     const auto shader = reinterpret_cast<const Shader*>(shaderData + shaderContainer->shaderOffset);
@@ -2107,6 +2116,46 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
             const size_t fin = out.find(definePareja, posPareja);
             if (inicio != std::string::npos && fin != std::string::npos)
                 out.erase(inicio, fin + definePareja.size() - inicio);
+        }
+    }
+
+    // UE3 cooked shaders frequently omit some samplers from their DX9 constant table while still
+    // fetching them as s0..s15 in microcode. Synthesize their deko3d bindings from dimensionesBuscadas.
+    {
+        std::string extraSamplers;
+        for (const auto& [nombre, dimensiones] : dimensionesBuscadas)
+        {
+            if (nombre.size() < 2 || nombre[0] != 's')
+                continue;
+            char* endptr = nullptr;
+            const unsigned long reg = std::strtoul(nombre.c_str() + 1, &endptr, 10);
+            if (!endptr || *endptr != '\0' || reg >= 16)
+                continue;
+            if (out.find(fmt::format("{}_Textura;", nombre)) != std::string::npos)
+                continue;
+            const char* dim = "2D";
+            if (dimensiones == (1u << uint32_t(TextureDimension::TextureCube)))
+                dim = "Cube";
+            else if (dimensiones == (1u << uint32_t(TextureDimension::Texture3D)))
+                dim = "3D";
+            extraSamplers += fmt::format("[[vk::binding({}, 0)]] Texture{}<float4> {}_Textura;\n", reg, dim, nombre);
+            extraSamplers += fmt::format("[[vk::binding({}, 1)]] SamplerState {}_Muestreo;\n", reg, nombre);
+            extraSamplers += fmt::format("#define {0}_Texture{1}DescriptorIndex {0}_Textura\n", nombre, dim);
+            extraSamplers += fmt::format("#define {0}_SamplerDescriptorIndex {0}_Muestreo\n", nombre);
+            if (strcmp(dim, "2D") == 0)
+            {
+                extraSamplers += fmt::format("[[vk::binding({}, 0)]] Texture2D<float4> {}_Pareja;\n", 16 + reg, nombre);
+                extraSamplers += fmt::format("#define {0}_Texture3DDescriptorIndex {0}_Pareja\n", nombre);
+            }
+            const uint32_t invBase = 360 + uint32_t(reg) * 8;
+            extraSamplers += fmt::format("#define {}_InvTamano float2(DS_COMPARTIDA_FLOAT({}), DS_COMPARTIDA_FLOAT({}))\n",
+                nombre, invBase, invBase + 4);
+        }
+        if (!extraSamplers.empty())
+        {
+            const size_t posMain = out.find("void main(");
+            if (posMain != std::string::npos)
+                out.insert(posMain, extraSamplers + "\n");
         }
     }
 
