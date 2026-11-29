@@ -1,0 +1,17 @@
+diff --git a/src/ui/windowed_app_main_switch.cpp b/src/ui/windowed_app_main_switch.cpp
+index 4f79067..d9bc273 100644
+--- a/src/ui/windowed_app_main_switch.cpp
++++ b/src/ui/windowed_app_main_switch.cpp
+@@ -58,6 +58,12 @@ namespace {
+ }  // namespace
+ 
+ int main(int argc, char* argv[]) {
++  static char kDefaultArg0[] = "sdmc:/switch/r6v-nx/r6v-nx.nro";
++  static char* kDefaultArgv[] = {kDefaultArg0, nullptr};
++  if (argc <= 0 || !argv || !argv[0]) {
++    argc = 1;
++    argv = kDefaultArgv;
++  }
+   auto remaining = rex::cvar::Init(argc, argv);
+   rex::cvar::ApplyEnvironment();
+   rex::InitLoggingEarly();

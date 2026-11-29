@@ -63,13 +63,23 @@ class R6vApp : public rex::ReXApp {
       return;
     }
     const auto folder = rex::filesystem::GetExecutableFolder();
-    if (folder.empty()) return;
-    for (const auto& candidate : {folder / "game", folder / "disc1", folder}) {
+    if (!folder.empty()) {
+      for (const auto& candidate : {folder / "game", folder / "disc1", folder}) {
+        if (std::filesystem::is_regular_file(candidate / "default.xex", ec)) {
+          paths.game_data_root = candidate;
+          return;
+        }
+      }
+    }
+#if defined(__SWITCH__)
+    for (const auto& candidate : {std::filesystem::path("sdmc:/switch/r6v-nx/game"),
+                                  std::filesystem::path("sdmc:/switch/r6v/game")}) {
       if (std::filesystem::is_regular_file(candidate / "default.xex", ec)) {
         paths.game_data_root = candidate;
         return;
       }
     }
+#endif
   }
 
   void OnPostInitLogging() override {
