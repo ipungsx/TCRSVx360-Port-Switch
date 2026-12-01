@@ -18,6 +18,7 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <rex/logging.h>
 #include <rex/memory/utils.h>
@@ -149,7 +150,7 @@ const char* Leer(const ds::Shader& shader, EntradaShader& e) {
 // of it is a cube, whatever the constant table says (Dead Space 2's g_envSampler is declared sampler2D), and the
 // renderer checks the fetch constant against the sampler's type. deko3d bindings: set 0, binding = register.
 void TiposDesdeSpirv(std::span<const uint32_t> spirv, std::vector<SamplerShader>& samplers) {
-  if (spirv.size() < 5 || spirv[0] != 0x07230203u || samplers.empty()) return;
+  if (spirv.size() < 5 || spirv[0] != 0x07230203u) return;
   std::unordered_map<uint32_t, uint32_t> dimension;  // OpTypeImage id -> Dim
   std::unordered_map<uint32_t, uint32_t> apunta;     // OpTypePointer id -> pointee
   std::unordered_map<uint32_t, uint32_t> tipo_var;   // OpVariable id -> its pointer type
@@ -166,6 +167,7 @@ void TiposDesdeSpirv(std::span<const uint32_t> spirv, std::vector<SamplerShader>
     i += palabras;
   }
   for (const auto& [var, b] : binding) {
+    if (b >= 16) continue;  // bindings 16..31 are 2D shadow-min pairs, not primary samplers
     const auto c = conjunto.find(var);
     if (c == conjunto.end() || c->second != 0) continue;
     const auto t = tipo_var.find(var);
@@ -174,10 +176,19 @@ void TiposDesdeSpirv(std::span<const uint32_t> spirv, std::vector<SamplerShader>
     if (p == apunta.end()) continue;
     const auto d = dimension.find(p->second);
     if (d == dimension.end()) continue;
+    const uint16_t tipo_spv = (d->second == 3) ? 14u : (d->second == 2 ? 13u : 12u);
+    bool found = false;
     for (SamplerShader& sampler : samplers) {
       if (sampler.registro != b) continue;
+      found = true;
       if (d->second == 3) sampler.tipo = 14;       // Dim Cube: SamplerCube
       else if (d->second == 2) sampler.tipo = 13;  // Dim 3D: Sampler3D
+    }
+    if (!found) {
+      SamplerShader extra;
+      extra.registro = uint16_t(b);
+      extra.tipo = tipo_spv;
+      samplers.push_back(extra);
     }
   }
 }
@@ -205,7 +216,8 @@ struct Biblioteca::Datos {
     uint32_t palabras, primera, media, ultima;
   };
   std::unordered_map<uint32_t, Validada> validadas;
-  std::unordered_map<uint64_t, const EntradaShader*> aprendidas;     // Huella(patched microcode)
+  std::unordered_set<const EntradaShader*> creados;                    // entries seen in D3DDevice_Create*Shader
+  std::unordered_map<uint64_t, const EntradaShader*> aprendidas;       // Huella(patched microcode)
   std::unordered_map<uint64_t, const EntradaShader*> por_microcodigo;  // step 3 results, nullptr included
   std::vector<uint32_t> temporal;
   Estadisticas estadisticas;
@@ -275,6 +287,7 @@ void Biblioteca::RegistrarObjeto(rex::memory::Memory* memoria, uint32_t objeto, 
     ++d.estadisticas.objetos_sin_entrada;
     return;
   }
+  d.creados.insert(entrada);
   if (!memoria || !objeto) {
     ++d.estadisticas.objetos_sin_direccion;
     return;
@@ -396,17 +409,23 @@ const EntradaShader* Biblioteca::Identificar(bool vertices, uint32_t fisica,
           for (size_t j = 0; j < 3; ++j) d.temporal[size_t(el.instruccion) * 3 + j] &= kFetchConserva[j];
         }
         if (d.temporal == e.microcodigo) {
-          elegido = &e;
-          break;
+          if (!elegido || d.creados.count(&e)) {
+            elegido = &e;
+            if (d.creados.count(&e)) break;
+          }
         }
       }
     }
-    // 4. A vertex shader D3D patched beyond its fetch bits: it may reorder the fetch instructions and rewrite the
-    // exports the pixel shader does not read. Each candidate's fetch instructions are ignored whole and the rest
-    // compared word by word; the closest one is taken if it is clearly the closest and differs in few words.
+    // 4. A vertex shader D3D patched beyond its fetch bits: it may reorder the fetch instructions, patch dstSwizzle,
+    // or rewrite unused exports. Ignore fetch instructions and compare the remaining words; break ties by preferring
+    // shaders actually created in this session (d.creados) and fewest masked-fetch mismatches. Accept exact non-fetch
+    // matches (mejor == 0) even when multiple containers share identical microcode (e.g. Bink 24-word VS).
     if (!elegido && vertices) {
       if (auto c = d.candidatos.find({vertices, uint32_t(microcodigo.size())}); c != d.candidatos.end()) {
         size_t mejor = SIZE_MAX, segundo = SIZE_MAX;
+        bool mejor_creado = false;
+        size_t mejor_fetch_diff = SIZE_MAX;
+        uint32_t empates_creados = 0;
         const EntradaShader* candidato = nullptr;
         for (uint32_t indice : c->second) {
           const EntradaShader& e = d.entradas[indice];
@@ -415,25 +434,42 @@ const EntradaShader* Biblioteca::Identificar(bool vertices, uint32_t fisica,
             for (size_t j = 0; j < 3; ++j) fetch[size_t(el.instruccion) * 3 + j] = true;
           }
           size_t distintas = 0;
+          size_t fetch_diff = 0;
           for (size_t w = 0; w < microcodigo.size() && distintas <= mejor; ++w) {
-            if (fetch[w]) continue;
+            if (fetch[w]) {
+              fetch_diff += (microcodigo[w] & kFetchConserva[w % 3]) != e.microcodigo[w];
+              continue;
+            }
             uint32_t a = microcodigo[w], b = e.microcodigo[w];
             distintas += a != b;
           }
+          const bool creado = d.creados.count(&e) != 0;
           if (distintas < mejor) {
             segundo = mejor;
             mejor = distintas;
+            mejor_creado = creado;
+            mejor_fetch_diff = fetch_diff;
+            empates_creados = creado ? 1 : 0;
             candidato = &e;
+          } else if (distintas == mejor) {
+            segundo = mejor;
+            if (creado) ++empates_creados;
+            if ((creado && !mejor_creado) || (creado == mejor_creado && fetch_diff < mejor_fetch_diff)) {
+              mejor_creado = creado;
+              mejor_fetch_diff = fetch_diff;
+              candidato = &e;
+            }
           } else if (distintas < segundo) {
             segundo = distintas;
           }
         }
-        if (candidato && mejor <= std::max<size_t>(3, microcodigo.size() / 8) && mejor < segundo) {
+        const bool claro = (mejor < segundo) || (mejor == 0) || (mejor_creado && empates_creados == 1);
+        if (candidato && mejor <= std::max<size_t>(3, microcodigo.size() / 8) && claro) {
           elegido = candidato;
           parecido = true;
           if (d.avisos_parecido++ < kMaxAvisos) {
-            REXLOG_WARN("[shaders] VS at {:08X} taken as n{} by similarity: {} words differ (next best {})", fisica,
-                        candidato->numero, mejor, segundo);
+            REXLOG_WARN("[shaders] VS at {:08X} taken as n{} by similarity: {} words differ (next best {}, created={})",
+                        fisica, candidato->numero, mejor, segundo, mejor_creado ? 1 : 0);
           }
           d.aprendidas[huella] = elegido;  // later loads of it: step 2
         }
