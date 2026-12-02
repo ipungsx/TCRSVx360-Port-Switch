@@ -40,7 +40,8 @@ std::atomic<uint32_t> g_written{0};
 std::atomic<uint32_t> g_rejected{0};
 
 [[maybe_unused]] void Dump(uint8_t* base, uint32_t address, const char* stage, bool missing) {
-  if (!address || !(missing || REXCVAR_GET(r6v_shader_dump))) return;
+  const bool dump_missing = missing && r6v::shaders::Global().cargada();
+  if (!address || !(dump_missing || REXCVAR_GET(r6v_shader_dump))) return;
   const uint32_t flags = REX_LOAD_U32(address);
   const uint32_t virtual_size = REX_LOAD_U32(address + 4);
   const uint32_t physical_size = REX_LOAD_U32(address + 8);
