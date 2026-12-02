@@ -36,7 +36,9 @@ REXCVAR_DEFINE_INT32(r6v_gamma, 100, "R6V", "Gamma in the output pass in hundred
     .range(80, 120);
 
 REXCVAR_DECLARE(int32_t, r6v_gpu_portatil_mhz);        // r6v_app.h
+#if R6V_DEKO3D
 REXCVAR_DECLARE(int32_t, nfsmw_nativo_anisotropico);   // sdk/src/x360/deko/texturas.cpp
+#endif
 REXCVAR_DECLARE(double, input_vibracion_fuerza);        // sdk/src/input/switch/switch_input_driver.cpp
 REXCVAR_DECLARE(bool, switch_contador_fps);              // sdk/src/input/switch/switch_input_driver.cpp
 
@@ -88,11 +90,13 @@ std::vector<Fila>& Filas() {
                    static constexpr int32_t kMhz[] = {0, 384, 460};
                    REXCVAR_SET(r6v_gpu_portatil_mhz, kMhz[i]);
                  }, true});
+#if R6V_DEKO3D
     f.push_back({"TEXTURE FILTERING", "nfsmw_nativo_anisotropico", {"TRILINEAR", "2x", "4x", "8x", "16x"},
                  {"0", "2", "4", "8", "16"},
                  [] { return Cercano({0, 2, 4, 8, 16}, REXCVAR_GET(nfsmw_nativo_anisotropico)); },
                  [](size_t i) { rex::cvar::SetFlagByName("nfsmw_nativo_anisotropico", std::array{"0", "2", "4", "8", "16"}[i]); },
                  true});
+#endif
     f.push_back({"ANTI-ALIASING", "r6v_fxaa", {"OFF", "FXAA"}, {"false", "true"},
                  [] { return size_t(REXCVAR_GET(r6v_fxaa)); }, [](size_t i) { REXCVAR_SET(r6v_fxaa, i == 1); }, false});
     f.push_back({"FILM GRAIN", "r6v_grano_pelicula", {"OFF", "ON"}, {"false", "true"},
@@ -172,7 +176,11 @@ void Pintar(const Estado& e) {
   lineas.push_back("\x03" " ! APPLIES AT THE NEXT START. DOCKED GPU: 768 MHZ");
   lineas.push_back("\x03" " UP/DOWN: ROW  LEFT/RIGHT: CHANGE  A: SAVE  B: CLOSE");
   if (!e.aviso.empty()) lineas.push_back("\x02 " + e.aviso);
+#if R6V_DEKO3D
   rex::ui::FijarSuperposicion(std::move(lineas));
+#else
+  (void)lineas;
+#endif
 }
 
 bool Guardar() {
@@ -203,7 +211,9 @@ bool Filtro(size_t ranura, uint64_t botones) {
   auto& filas = Filas();
   if (nuevos & kCerrar) {
     e.abierto = false;
+#if R6V_DEKO3D
     rex::ui::FijarSuperposicion({});
+#endif
     REXLOG_INFO("r6v: menu de opciones cerrado");
     return true;
   }
@@ -258,9 +268,9 @@ void CargarOpciones() {
   std::error_code ec;
   if (!std::filesystem::exists(Fichero(), ec)) return;
   rex::cvar::LoadConfig(Fichero());
-  REXLOG_INFO("r6v: opciones de {} (GPU portatil {} MHz, anisotropico {}, FXAA {}, grano {}, luz volumetrica {}, "
+  REXLOG_INFO("r6v: opciones de {} (GPU portatil {} MHz, FXAA {}, grano {}, luz volumetrica {}, "
               "brillo {}, gamma {})",
-              Fichero().string(), REXCVAR_GET(r6v_gpu_portatil_mhz), REXCVAR_GET(nfsmw_nativo_anisotropico),
+              Fichero().string(), REXCVAR_GET(r6v_gpu_portatil_mhz),
               REXCVAR_GET(r6v_fxaa), REXCVAR_GET(r6v_grano_pelicula), REXCVAR_GET(r6v_luz_volumetrica),
               REXCVAR_GET(r6v_brillo), REXCVAR_GET(r6v_gamma));
 }

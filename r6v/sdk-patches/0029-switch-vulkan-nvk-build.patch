@@ -1,0 +1,60 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4cac0f5..f3cd5c1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -38,9 +38,12 @@ option(REXGLUE_SWITCH_DEKO3D               "Switch: title-provided deko3d render
+ # D3D12: Windows only, ON by default.
+ # Vulkan: Cross-platform, ON by default on Linux, OFF by default on Windows.
+ if(REXGLUE_PLATFORM_SWITCH)
+-    # deko3d is the renderer; the title provides it. No desktop backend.
+     set(REXGLUE_USE_D3D12 OFF)
+-    set(REXGLUE_USE_VULKAN OFF)
++    if(REXGLUE_SWITCH_DEKO3D)
++        set(REXGLUE_USE_VULKAN OFF)
++    else()
++        set(REXGLUE_USE_VULKAN ON)
++    endif()
+ elseif(WIN32)
+     option(REXGLUE_USE_D3D12  "Enable D3D12 graphics backend" ON)
+     option(REXGLUE_USE_VULKAN "Enable Vulkan graphics backend" OFF)
+diff --git a/cmake/rexglue_switch.cmake b/cmake/rexglue_switch.cmake
+index d653df2..ae67287 100644
+--- a/cmake/rexglue_switch.cmake
++++ b/cmake/rexglue_switch.cmake
+@@ -35,6 +35,19 @@ elseif(NOT EXISTS "${REXGLUE_SWITCH_NVK_SDK}/lib/libvulkan.a")
+     message(FATAL_ERROR
+         "REXGLUE_SWITCH_NVK_SDK must point at <mesa-...-horizon-sdk>/opt/devkitpro/portlibs/switch "
+         "(no lib/libvulkan.a under '${REXGLUE_SWITCH_NVK_SDK}')")
++else()
++    if(NOT TARGET rex::switch_gpu)
++        add_library(rexglue_switch_gpu INTERFACE)
++        add_library(rex::switch_gpu ALIAS rexglue_switch_gpu)
++        target_include_directories(rexglue_switch_gpu INTERFACE "${REXGLUE_SWITCH_NVK_SDK}/include")
++        target_link_directories(rexglue_switch_gpu INTERFACE
++            "${REXGLUE_SWITCH_NVK_SDK}/lib"
++            "${DEVKITPRO}/portlibs/switch/lib"
++            "${DEVKITPRO}/libnx/lib")
++        target_link_libraries(rexglue_switch_gpu INTERFACE
++            vulkan expat z zstd vulkan expat z zstd nx stdc++ m)
++        target_link_options(rexglue_switch_gpu INTERFACE -pthread)
++    endif()
+ endif()
+ 
+ # Static NVK. Not find_package(Vulkan): the Mesa SDK's config requires libelf,
+diff --git a/include/rex/ui/vulkan/api.h b/include/rex/ui/vulkan/api.h
+index 246fe22..2b5470d 100644
+--- a/include/rex/ui/vulkan/api.h
++++ b/include/rex/ui/vulkan/api.h
+@@ -63,6 +63,12 @@
+ #endif
+ #endif
+ 
++#if REX_PLATFORM_SWITCH
++#ifndef VULKAN_HPP_ENABLE_DYNAMIC_LOADER_TOOL
++#define VULKAN_HPP_ENABLE_DYNAMIC_LOADER_TOOL 0
++#endif
++#endif
++
+ #include <vulkan/vulkan.h>
+ #include <vulkan/vulkan_hpp_macros.hpp>
+ #include <vulkan/vulkan_to_string.hpp>
