@@ -1,0 +1,1852 @@
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index 4cffec3..8fb7347 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -25,10 +25,14 @@
+ 
+ #include <array>
+ #include <cstdint>
++#include <deque>
+ #include <memory>
+ #include <mutex>
+ #include <string>
+ #include <thread>
++#include <map>
++#include <set>
++#include <tuple>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+@@ -131,6 +135,16 @@ struct EntradaVerticesDk {
+     uint32_t ubicacion, enlace, offset;
+   };
+   std::vector<Atributo> lista;  // for the diagnostics: the position's stream
++  // The fetches the shader does itself (ElementoVertice::manual): each one's descriptor for dsVfetch (shader_common.h
++  // of the deko3d library: uint4 {storage buffer | format << 8 | signed << 16 | integer << 17, offset, stride,
++  // g_InputRemap code}) at its element's position, and the fetch constants of the storage buffers (0-3).
++  struct Manual {
++    uint32_t k = 0;  // the element's position: the descriptor's index
++    uint32_t ranura = 0, formato = 0, offset = 0, zancada = 0, remapeo = 0;
++    bool con_signo = false, entero = false;
++  };
++  std::vector<Manual> manuales;
++  std::vector<uint32_t> ranuras_manuales;  // storage buffer b reads vertex fetch constant ranuras_manuales[b]
+ };
+ 
+ class RenderDk final : public DestinosNativos {
+@@ -143,14 +157,18 @@ class RenderDk final : public DestinosNativos {
+   bool Copiar(const RegistrosCopia& registros) override;
+   bool Presentar(rex::ui::Presenter* presentador, const TexturaSwap& swap, uint32_t ancho, uint32_t alto) override;
+   void RampaGamma(const std::array<std::array<uint16_t, 3>, 256>& rampa) override;
+-  void EmpezarOclusion(uint32_t base) override { (void)base; }
++  void EmpezarOclusion(uint32_t base) override;
+   bool TerminarOclusion(uint32_t base, uint64_t& muestras) override {
+     (void)base;
+     muestras = 0;
+-    return false;  // not measured yet: the system answers the game with its "visible" value
++    return false;  // only the asynchronous form is measured: the system answers the game with its "visible" value
+   }
++  uint64_t TerminarOclusionAsincrona(uint32_t base) override;
++  bool ResultadoOclusion(uint64_t ticket, uint64_t& muestras) override;
++  void EnviarOclusiones() override;
+   void EstadisticasOclusion(uint64_t valores[5]) const override;
+   bool Dibujar(const PeticionDibujo& peticion) override;  // nfsmw_dk_dibujos.cpp
++  void PedirVolcado() override { volcado_pedido_ = true; }
+   EstadisticasDibujos EstadisticasDeDibujos() const override;
+   void EsperarSubidas() override {}  // vertices are copied on the ring thread, before Dibujar returns
+   uint64_t CopiasProfundidad() const override { return copias_profundidad_; }
+@@ -206,25 +224,98 @@ class RenderDk final : public DestinosNativos {
+   // engine (0.78 ms per Mpixel), keeps compressed images compressed, and orders against draws with Fragments barriers
+   // instead of Full ones. rop_sin_barrera_: render target writes since the last barrier that made them visible to
+   // sampling; copia3d_pendiente_: a copy since then, which the next draw or clear waits for.
++  // modos_signo (4 ints, per destination channel): 0 copy, 1 signed 8-bit, 2 biased (2x - 1); nullptr: plain copy.
++  // bytes_profundidad: a depth source written to a color destination as the guest's 32-bit depth word in bytes
++  // (BytesProfundidad).
+   bool Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32_t ancho, uint32_t alto, ImagenDk& destino,
+-                uint32_t dx, uint32_t dy);
++                uint32_t dx, uint32_t dy, const int32_t* modos_signo = nullptr, bool bytes_profundidad = false,
++                float escala_rgb = 1.0f, float escala_a = 1.0f);
+   bool rop_sin_barrera_ = true;
+   bool copia3d_pendiente_ = false;
+   uint64_t copias_3d_ = 0, barreras_fragmentos_ = 0;
+-  DkShader fs_copia_color_{}, fs_copia_profundidad_{};
+-  bool fs_copia_color_valido_ = false, fs_copia_profundidad_valido_ = false;
++  DkShader fs_copia_color_{}, fs_copia_profundidad_{}, fs_copia_signo_{}, fs_bytes_profundidad_{};
++  bool fs_copia_color_valido_ = false, fs_copia_profundidad_valido_ = false, fs_copia_signo_valido_ = false,
++       fs_bytes_profundidad_valido_ = false;
++  // A depth resolve fetched as 8_8_8_8 color: the GPU reads the bytes of the 32-bit word the resolve wrote (depth in
++  // the top 24 bits, stencil in the low 8), so X is the stencil and Y..W the depth's bytes from the lowest. The host
++  // resolve holds depth only (its 3D copy writes no stencil), read as depth in every channel. Dead Space 2's ghost
++  // necromorphs (final fight) take their mask from that X: the stencil their draws wrote, 255 on them and 0 around;
++  // read as depth they came out faint. So the resolves to a base such a fetch was seen reading get a color image
++  // of those bytes, made from the depth target at each resolve (CopiarProfundidad), sampled instead (texturas.cpp).
++  struct BytesProfundidad {
++    ImagenDk imagen;
++    uint64_t version = UINT64_MAX;  // the resolve's version it was made with
++  };
++  std::unordered_map<uint32_t, BytesProfundidad> bytes_profundidad_;
++  std::unordered_set<uint32_t> bases_bytes_profundidad_;
++  void HacerBytesProfundidad(const ImagenDk& profundidad, uint32_t base, const ImagenDk& resuelta, int32_t x0,
++                             int32_t y0, uint32_t ancho, uint32_t alto, uint32_t dx, uint32_t dy);
++  // A resolved texture sampled with signed or biased components (TextureSign 1 or 2): the GPU applies them while
++  // fetching, the host image holds the unsigned values, so a converted copy is sampled instead (texturas.cpp).
++  struct ConvertidaSigno {
++    ImagenDk imagen;
++    uint64_t version = UINT64_MAX;
++  };
++  std::unordered_map<uint64_t, ConvertidaSigno> convertidas_signo_;
++  // A resolved texture sampled by a fetch smaller than it (a 320x180 resolve into a 640-wide texture, read as 320x180):
++  // a copy of its top-left corner at the fetch's size, so normalized coordinates cover what the game means.
++  const ImagenDk* ResueltaRecortada(const ImagenDk& resuelta, uint32_t ancho, uint32_t alto);
++  std::unordered_map<uint64_t, ConvertidaSigno> recortadas_;
++  // Depth resolves of one size laid one after another in memory and fetched as one taller texture (Dead Space 3's
++  // shadow cascades: three 960x960 resolves 0x384000 bytes apart, read as 960x2880): an image of the fetch's size with
++  // each slice copied to its rows, and the serie and version of the resolve each slice came from.
++  struct ApiladaDk {
++    ImagenDk imagen;
++    uint64_t series[4] = {};
++    uint64_t versiones[4] = {};
++  };
++  const ImagenDk* ResueltaApilada(uint32_t base, const ImagenDk& primera, uint32_t alto);
++  std::unordered_map<uint64_t, ApiladaDk> apiladas_;
++  std::set<uint64_t> sesgos_valores_vistos_;  // polygon offset (scale, offset) pairs logged once (Dibujar)
++  std::set<uint32_t> sesgos_vistos_;  // depth-only target widths whose bias was logged (Dibujar)
++  // A 3D texture whose slices are resolved textures (Dead Space 2's color grading LUT, Copiar): its host image and the
++  // version of each slice it holds.
++  struct VolumenResuelto {
++    ImagenDk imagen;
++    std::vector<uint64_t> versiones;
++    uint64_t fotograma = UINT64_MAX;
++  };
++  std::unordered_map<uint64_t, VolumenResuelto> volumenes_resueltos_;
++  const ImagenDk* ResueltaConSigno(const ImagenDk& resuelta, uint32_t signos);
+   deko::Subida Reservar(uint32_t bytes, uint32_t alineacion);
+ 
+   // ---- Render targets and resolved textures (nfsmw_dk_destinos.cpp)
+   ImagenDk* DestinoColor(uint32_t base, uint32_t formato, uint32_t pitch);
+   ImagenDk* DestinoProfundidad(uint32_t base, uint32_t formato, uint32_t pitch);
+   // The resolved texture at that address, if one exists and has content.
+-  const ImagenDk* TexturaResuelta(uint32_t direccion);
++  // `ancho`/`alto`: the size the fetch constant gives (0 = any). With several sizes resolved to that address
++  // (resueltas_otras_), the one of that size.
++  const ImagenDk* TexturaResuelta(uint32_t direccion, uint32_t ancho = 0, uint32_t alto = 0);
+   struct Resuelta {
+     ImagenDk imagen;
+     uint32_t formato_guest = 0;
+     bool escrita = false;
++    uint64_t uso = 0;  // uso_resueltas_ when last resolved or sampled: the least recent size goes first
++  };
++  // The frame dump (PedirVolcado): from one Swap to the next, each resolved texture written is copied to a read-back
++  // block; at the next Swap the GPU is waited for and they are written as BMPs (destinos.cpp, TerminarVolcado).
++  struct EntradaVolcado {
++    uint32_t offset = 0, ancho = 0, alto = 0, bpp = 0, base = 0, formato_guest = 0;
++    DkImageFormat formato = DkImageFormat_None;
+   };
++  void VolcarResuelta(const ImagenDk& imagen, uint32_t base, uint32_t formato_guest);
++  void TerminarVolcado();
++  bool volcado_pedido_ = false, volcando_ = false;
++  uint32_t dibujos_sin_envio_ = 0;  // draws recorded since the last submission (nfsmw_dk_envio_parcial)
++  DkMemBlock volcado_bloque_ = nullptr;
++  uint8_t* volcado_cpu_ = nullptr;
++  DkGpuAddr volcado_gpu_ = 0;
++  uint32_t volcado_usados_ = 0, volcados_ = 0;
++  std::vector<EntradaVolcado> volcado_;
++  // The width of the texture a resolve writes (see Copiar): the pitch, or the resolve's own width when it starts at the
++  // left edge and is narrower than the pitch by less than 32 texels (the rest is padding), unless the address already
++  // has a texture of the full pitch and height: then it is a box in it.
++  uint32_t AnchoResuelta(uint32_t base, int32_t x0, uint32_t ancho_resolve, uint32_t pitch, uint32_t alto) const;
+   Resuelta* ObtenerResuelta(uint32_t base, uint32_t ancho, uint32_t alto, uint32_t formato, bool intercambio_rb,
+                             bool profundidad);
+   bool CrearImagen(ImagenDk& imagen, DkImageType tipo, DkImageFormat formato, uint32_t ancho, uint32_t alto,
+@@ -237,6 +328,15 @@ class RenderDk final : public DestinosNativos {
+   void CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool borrara);
+   // A pending depth clear (ImagenDk::borrado_pendiente) recorded now on its own: before a copy or a swap reads it.
+   void HacerBorradoPendiente(ImagenDk& destino);
++  // A clear of a rectangle smaller than the target, done now inside it (Copiar and BorrarProfundidad clear whole
++  // targets otherwise). The final fight of Dead Space 2 clears only the box of ghost Nicole's room.
++  // solo_estencil: a depth target's stencil only, its depth kept (kCopiaSoloEstencil).
++  void BorrarRectangulo(ImagenDk& destino, int32_t x0, int32_t y0, int32_t x1, int32_t y1, const float* color,
++                        float z, uint8_t estencil, bool solo_estencil = false);
++  bool RectanguloParcial(const ImagenDk& destino, int32_t x0, int32_t y0, int32_t x1, int32_t y1) const {
++    return x0 > 0 || y0 > 0 || x1 < int32_t(destino.ancho) || y1 < int32_t(destino.alto);
++  }
++  std::unordered_set<uint64_t> borrados_rectangulo_vistos_;  // BorrarRectangulo: each rectangle logged once
+   // The rows of a clear: the useful area, if known.
+   uint32_t AltoDeBorrado(const ImagenDk& destino) const;
+   // The clear of a bound target (index `i` among the bound colors, or depth) on rows [desde, hasta).
+@@ -393,7 +493,10 @@ class RenderDk final : public DestinosNativos {
+   // check; resolved textures and cubemaps, this frame only).
+   uint32_t PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint32_t& ancho, uint32_t& alto, bool& puntual,
+                            uint64_t& valido_hasta);
+-  uint32_t VistaDe(const ImagenDk& imagen, uint32_t swizzle_guest, uint16_t swizzle_host);
++  // formato_vista: DkImageFormat_None keeps the image's; a compatible one reinterprets it (signed, sRGB).
++  // estencil: a depth image's stencil (unsigned integer) instead of its depth.
++  uint32_t VistaDe(const ImagenDk& imagen, uint32_t swizzle_guest, uint16_t swizzle_host,
++                   DkImageFormat formato_vista = DkImageFormat_None, bool estencil = false);
+   uint32_t SamplerDe(const uint32_t* f, bool puntual);
+   uint32_t VaciaDe(uint16_t tipo_shader) const;
+   bool LeerNivel(uint64_t direccion, bool mosaico, uint32_t pitch_bloques, uint64_t fila_bytes, const FormatoDk& tf,
+@@ -422,12 +525,40 @@ class RenderDk final : public DestinosNativos {
+   std::unordered_map<uint64_t, ImagenDk> destinos_;
+   std::unordered_map<uint64_t, ImagenDk> profundidades_;
+   std::unordered_map<uint32_t, Resuelta> resueltas_;
++  // The other sizes resolved to the same address, kept instead of destroyed. Dead Space 2 resolves 1280x360 and
++  // 1280x720 to one address every frame: each resolve destroyed and recreated the other's texture (175 times in
++  // 10 s), and the effects that sample the older one read an empty image (half the screen, in the decompression
++  // scene). Key: base, width, height, host format. At most kOtrasPorBase per address, the least recently used
++  // dropped first: Dante's Inferno resolves five sizes to one address, and dropping by key order (the smallest
++  // heights kept) destroyed the 1280x720 and 1280x360 ones of every frame again.
++  std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, Resuelta> resueltas_otras_;
++  static constexpr uint32_t kOtrasPorBase = 6;
++  uint64_t uso_resueltas_ = 0;
+   // Read-backs: kBytesLecturaRanura per work slot in one CPU-cached, GPU-uncached block
+   std::vector<LecturasRanura> lecturas_;
+   DkMemBlock lectura_bloque_ = nullptr;
+   uint8_t* lectura_cpu_ = nullptr;
+   DkGpuAddr lectura_gpu_ = 0;
+   uint64_t lecturas_hechas_ = 0, lecturas_escritas_ = 0, lecturas_sin_sitio_ = 0;
++  // Occlusion queries: the GPU's samples-passed counter reported at each query's start and end (16 bytes each, a
++  // pair per query) into a CPU-cached block. A query's count is read once its work's fence has passed.
++  struct ConsultaDk {
++    uint32_t par = 0;          // pair index in oclusion_bloque_
++    uint64_t ticket = 0;
++    uint64_t trabajo = 0;      // the work its end was recorded in
++    uint64_t dibujados = 0;    // dibujados_ at its start: a query no draw went into is not counted
++  };
++  static constexpr uint32_t kParesOclusion = 4096;
++  DkMemBlock oclusion_bloque_ = nullptr;
++  uint8_t* oclusion_cpu_ = nullptr;
++  DkGpuAddr oclusion_gpu_ = 0;
++  uint32_t oclusion_siguiente_ = 0;
++  std::unordered_map<uint32_t, ConsultaDk> oclusion_abiertas_;     // by base: started, not ended
++  std::deque<ConsultaDk> oclusion_pendientes_;                     // ended, the GPU has not finished them
++  std::unordered_map<uint64_t, uint64_t> oclusion_listas_;         // by ticket: counted, not asked for yet
++  uint64_t oclusion_ticket_ = 0;
++  uint64_t oclusion_stats_[5] = {};  // as EstadisticasOclusion
++  void LeerOclusionesTerminadas();
+   // GPU time: timestamps at the start and the end of each work's command list (the pre-list's uploads before it are
+   // not counted). Totals since start, as TiempoGpu gives them.
+   std::vector<std::vector<uint8_t>> marcas_;  // per slot: the category starting at each timestamp
+@@ -703,4 +834,8 @@ class RenderDk final : public DestinosNativos {
+ std::unique_ptr<DestinosNativos> CrearDestinosDeko3d(deko::ProveedorDeko3d* proveedor, rex::memory::Memory* memoria,
+                                                     rex::x360::RenderHooks& hooks);  // default in nfsmw_dk_destinos.h
+ 
++// Host formats of what the backend can draw into and resolve to (destinos.cpp). false: not handled yet.
++bool FormatoDestinoColorDk(uint32_t formato_destino, DkImageFormat& host);  // ColorRenderTargetFormat
++bool FormatoResueltaDk(uint32_t formato_copia, DkImageFormat& host);        // ColorFormat of RB_COPY_DEST_INFO
++
+ }  // namespace rex::x360
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index dcd46c7..420c68e 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -8,12 +8,17 @@
+ #include <rex/graphics/registers.h>
+ #include <rex/graphics/xenos.h>
+ #include <rex/logging.h>
++#include <rex/thread.h>
+ #include <rex/memory/utils.h>
+ #include <rex/ui/presenter.h>
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdio>
+ #include <cstring>
++#include <mutex>
++#include <deque>
++#include <condition_variable>
+ #include <filesystem>
+ #include <fstream>
+ #include <thread>
+@@ -271,10 +276,27 @@ constexpr const char* kFsCopiaColor = R"(#version 460
+ layout(binding = 0) uniform sampler2D origen;
+ layout(std140, binding = 0) uniform Copia {
+   ivec4 desplazamiento;
++  vec4 escala;
+ } copia;
+ layout(location = 0) out vec4 color;
+ void main() {
+-  color = texelFetch(origen, ivec2(gl_FragCoord.xy) + copia.desplazamiento.xy, 0);
++  color = texelFetch(origen, ivec2(gl_FragCoord.xy) + copia.desplazamiento.xy, 0) * copia.escala;
++}
++)";
++// The same copy with each channel's TextureSign applied: 1 reads the 8-bit value as signed, 2 as biased (2x - 1).
++constexpr const char* kFsCopiaSigno = R"(#version 460
++layout(binding = 0) uniform sampler2D origen;
++layout(std140, binding = 0) uniform Copia {
++  ivec4 desplazamiento;
++  ivec4 modos;
++} copia;
++layout(location = 0) out vec4 color;
++void main() {
++  vec4 t = texelFetch(origen, ivec2(gl_FragCoord.xy) + copia.desplazamiento.xy, 0);
++  vec4 b = floor(t * 255.0 + 0.5);
++  vec4 firmado = max(mix(b, b - 256.0, greaterThanEqual(b, vec4(128.0))) / 127.0, vec4(-1.0));
++  color = mix(t, firmado, equal(copia.modos, ivec4(1)));
++  color = mix(color, t * 2.0 - 1.0, equal(copia.modos, ivec4(2)));
+ }
+ )";
+ constexpr const char* kFsCopiaProfundidad = R"(#version 460
+@@ -287,9 +309,67 @@ void main() {
+ }
+ )";
+ 
++// A depth target as the guest's 32-bit depth word in bytes (RenderDk::BytesProfundidad): the stencil in R, the 24-bit
++// depth's bytes from the lowest in G, B, A.
++constexpr const char* kFsBytesProfundidad = R"(#version 460
++layout(binding = 0) uniform sampler2D origen;
++layout(binding = 1) uniform usampler2D estencil;
++layout(std140, binding = 0) uniform Copia {
++  ivec4 desplazamiento;
++} copia;
++layout(location = 0) out vec4 color;
++void main() {
++  ivec2 p = ivec2(gl_FragCoord.xy) + copia.desplazamiento.xy;
++  uint z = uint(clamp(texelFetch(origen, p, 0).r, 0.0, 1.0) * 16777215.0 + 0.5);
++  uint s = texelFetch(estencil, p, 0).r & 0xFFu;
++  color = vec4(float(s), float(z & 0xFFu), float((z >> 8) & 0xFFu), float(z >> 16)) / 255.0;
++}
++)";
++
+ constexpr uint32_t kRampaExacta = 1, kRampaGraduacion = 2, kRampaFxaa = 4;
+ constexpr uint32_t kBytesUboRampa = 4 * 16;  // mezcla, efectos, desplazamiento, inverso (the ramp is a texture)
+ 
++constexpr uint32_t kBytesVolcado = 48u << 20;  // the frame dump's read-back block (PedirVolcado)
++
++float MedioAFloat(uint16_t h) {
++  const uint32_t signo = uint32_t(h >> 15) << 31, exponente = (h >> 10) & 0x1F, mantisa = h & 0x3FF;
++  if (exponente == 0) {
++    const float v = std::ldexp(float(mantisa), -24);
++    return signo ? -v : v;
++  }
++  const uint32_t f = exponente == 31 ? (signo | 0x7F800000u | (mantisa << 13))
++                                     : (signo | ((exponente + 112) << 23) | (mantisa << 13));
++  float v;
++  std::memcpy(&v, &f, 4);
++  return v;
++}
++
++// A 24-bit BMP of `bgr` (width * height * 3, top row first).
++void EscribirBmp(const std::filesystem::path& ruta, uint32_t ancho, uint32_t alto, const std::vector<uint8_t>& bgr) {
++  const uint32_t fila = (ancho * 3 + 3) & ~3u;
++  uint8_t cabecera[54] = {'B', 'M'};
++  auto u32 = [&](size_t at, uint32_t v) { std::memcpy(cabecera + at, &v, 4); };
++  u32(2, 54 + fila * alto);
++  u32(10, 54);
++  u32(14, 40);
++  u32(18, ancho);
++  u32(22, alto);
++  cabecera[26] = 1;
++  cabecera[28] = 24;
++  u32(34, fila * alto);
++  // The whole file in memory and one write: small writes to the SD card take 10-50 ms each (720 rows: seconds).
++  std::vector<uint8_t> archivo(sizeof(cabecera) + size_t(fila) * alto, 0);
++  std::memcpy(archivo.data(), cabecera, sizeof(cabecera));
++  for (uint32_t y = 0; y < alto; ++y) {
++    std::memcpy(archivo.data() + sizeof(cabecera) + size_t(y) * fila, bgr.data() + size_t(alto - 1 - y) * ancho * 3,
++                size_t(ancho) * 3);
++  }
++  if (FILE* f = std::fopen(ruta.string().c_str(), "wb")) {
++    std::fwrite(archivo.data(), 1, archivo.size(), f);
++    std::fclose(f);
++  }
++}
++
+ }  // namespace
+ 
+ // ---- Construction
+@@ -313,6 +393,9 @@ RenderDk::RenderDk(deko::ProveedorDeko3d& proveedor, rex::memory::Memory* memori
+   lectura_bloque_ = nucleo_.CrearBloqueLectura(kRanuras * kBytesLecturaRanura, "lecturas de vuelta (por ranura)");
+   lectura_cpu_ = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(lectura_bloque_));
+   lectura_gpu_ = dkMemBlockGetGpuAddr(lectura_bloque_);
++  oclusion_bloque_ = nucleo_.CrearBloqueLectura(kParesOclusion * 32, "consultas de oclusion");
++  oclusion_cpu_ = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(oclusion_bloque_));
++  oclusion_gpu_ = dkMemBlockGetGpuAddr(oclusion_bloque_);
+   if (REXCVAR_GET(nfsmw_dk_perfil_gpu_s) > 0) {
+     perfil_bloque_ = nucleo_.CrearBloqueLectura(kMarcasPerfil * 32, "perfil de la GPU por dibujo");
+     perfil_cpu_ = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(perfil_bloque_));
+@@ -327,7 +410,9 @@ RenderDk::RenderDk(deko::ProveedorDeko3d& proveedor, rex::memory::Memory* memori
+   }
+   RecalcularRampa();
+ 
+-  // The DKSH cache: the console's own, or the one the PC tool made (shaders/dksh) next to the NRO.
++  // The DKSH cache: the console's own (cache/, what it compiled while playing) and the one the PC tool made next to the
++  // NRO (shaders/build_library.sh), merged. Loading only the first, a library rebuilt on the PC had none of its new or
++  // changed shaders: each one was compiled on the console when first drawn, 4-9 s each for Dead Space 2's particles.
+   std::string motivo;
+   for (const std::filesystem::path& ruta :
+        {RutaCache(), rex::filesystem::GetExecutableFolder() / "shadercache_dksh.bin"}) {
+@@ -336,11 +421,19 @@ RenderDk::RenderDk(deko::ProveedorDeko3d& proveedor, rex::memory::Memory* memori
+       continue;
+     }
+     std::vector<uint8_t> datos((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+-    if (cache_.Cargar(datos, motivo)) {
+-      REXLOG_INFO("[deko3d] cache de DKSH: {} entradas de {}", cache_.size(), ruta.string());
+-      break;
++    deko::CacheDksh leida;
++    if (!leida.Cargar(datos, motivo)) {
++      REXLOG_WARN("[deko3d] cache de DKSH {} no se usa: {}", ruta.string(), motivo);
++      continue;
+     }
+-    REXLOG_WARN("[deko3d] cache de DKSH {} no se usa: {}", ruta.string(), motivo);
++    size_t nuevas = 0;
++    for (const auto& [clave, dksh] : leida.entradas()) {
++      if (!cache_.Buscar(clave)) {
++        cache_.Anadir(clave, dksh);
++        ++nuevas;
++      }
++    }
++    REXLOG_INFO("[deko3d] cache de DKSH: {} entradas de {} ({} nuevas)", leida.size(), ruta.string(), nuevas);
+   }
+   if (!cache_.size()) {
+     REXLOG_WARN("[deko3d] sin cache de DKSH: cada shader se compila en la consola la primera vez que se usa");
+@@ -529,9 +622,12 @@ void RenderDk::AntesDe3D() {
+ }
+ 
+ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32_t ancho, uint32_t alto,
+-                        ImagenDk& destino, uint32_t dx, uint32_t dy) {
++                        ImagenDk& destino, uint32_t dx, uint32_t dy, const int32_t* modos_signo,
++                        bool bytes_profundidad, float escala_rgb, float escala_a) {
+   const bool z = destino.profundidad;
+-  if (!vs_salida_valido_ || !(z ? fs_copia_profundidad_valido_ : fs_copia_color_valido_)) {
++  if (!vs_salida_valido_ || !(z ? fs_copia_profundidad_valido_ : fs_copia_color_valido_) ||
++      (modos_signo && (z || !fs_copia_signo_valido_)) ||
++      (bytes_profundidad && (z || !origen.profundidad || !fs_bytes_profundidad_valido_))) {
+     return false;
+   }
+   AsegurarTrabajo();
+@@ -542,7 +638,17 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   }
+   const int32_t desplazamiento[4] = {int32_t(x0) - int32_t(dx), int32_t(y0) - int32_t(dy), 0, 0};
+   std::memcpy(ubo.cpu, desplazamiento, sizeof(desplazamiento));
+-  const uint32_t ranura = VistaDe(origen, 0x688, z ? 0 /* RRRR */ : 0x688);
++  if (modos_signo) {
++    std::memcpy(ubo.cpu + sizeof(desplazamiento), modos_signo, 4 * sizeof(int32_t));
++  } else if (!z && !bytes_profundidad) {
++    const float escala[4] = {escala_rgb, escala_rgb, escala_rgb, escala_a};
++    std::memcpy(ubo.cpu + sizeof(desplazamiento), escala, sizeof(escala));
++  }
++  const uint32_t ranura = VistaDe(origen, 0x688, z || bytes_profundidad ? 0 /* RRRR */ : 0x688);
++  const uint32_t ranura_estencil = bytes_profundidad ? VistaDe(origen, 0x688, 0, DkImageFormat_None, true) : 0;
++  if (bytes_profundidad && !ranura_estencil) {
++    return false;
++  }
+   DkCmdBuf cmd = nucleo_.comandos();
+   MarcarGpu(kGpuCopias);
+   if (transferencia_sin_barrera_) {
+@@ -596,10 +702,16 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   dkCmdBufBindDepthStencilState(cmd, &ds);
+   dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+   dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
+-  const DkShader* shaders[2] = {&vs_salida_, z ? &fs_copia_profundidad_ : &fs_copia_color_};
++  const DkShader* shaders[2] = {&vs_salida_, z                   ? &fs_copia_profundidad_
++                                             : bytes_profundidad ? &fs_bytes_profundidad_
++                                             : modos_signo       ? &fs_copia_signo_
++                                                                 : &fs_copia_color_};
+   dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
+   dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, ubo.gpu, 256);
+   dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(ranura, 0));
++  if (bytes_profundidad) {
++    dkCmdBufBindTexture(cmd, DkStage_Fragment, 1, dkMakeTextureHandle(ranura_estencil, 0));
++  }
+   dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+   ++copias_3d_;
+   copia3d_pendiente_ = true;
+@@ -693,6 +805,69 @@ void RenderDk::PrepararDestino(ImagenDk& imagen) {
+   OlvidarEstado();
+ }
+ 
++// Render target formats: 8_8_8_8 (and its gamma form) as before; Dead Space 2 also draws into 32_FLOAT (its 64x8
++// exposure target) and the float and 10-bit formats are mapped the same way. 2_10_10_10_FLOAT has no host
++// equivalent with alpha: 16-bit float keeps its range.
++bool FormatoDestinoColorDk(uint32_t formato_destino, DkImageFormat& host) {
++  switch (formato_destino) {
++    case 0:   // k_8_8_8_8
++    case 1:   // k_8_8_8_8_GAMMA
++      host = DkImageFormat_RGBA8_Unorm;
++      return true;
++    case 2:   // k_2_10_10_10
++    case 10:  // k_2_10_10_10_AS_10_10_10_10
++      host = DkImageFormat_RGB10A2_Unorm;
++      return true;
++    case 3:   // k_2_10_10_10_FLOAT
++    case 12:  // k_2_10_10_10_FLOAT_AS_16_16_16_16
++    case 7:   // k_16_16_16_16_FLOAT
++      host = DkImageFormat_RGBA16_Float;
++      return true;
++    case 6:   // k_16_16_FLOAT
++      host = DkImageFormat_RG16_Float;
++      return true;
++    case 14:  // k_32_FLOAT
++      host = DkImageFormat_R32_Float;
++      return true;
++    case 15:  // k_32_32_FLOAT
++      host = DkImageFormat_RG32_Float;
++      return true;
++    default:
++      return false;
++  }
++}
++
++// Resolve (copy destination) formats. 5_6_5 is kept as RGBA8: a resolved texture is sampled from its host image, not
++// from guest memory, so only the values matter (Dead Space 2 resolves into 5_6_5 and samples it back).
++bool FormatoResueltaDk(uint32_t formato_copia, DkImageFormat& host) {
++  switch (formato_copia) {
++    case 6:   // k_8_8_8_8
++    case 8:   // k_8_8_8_8_A
++    case 50:  // k_8_8_8_8_AS_16_16_16_16
++    case 4:   // k_5_6_5
++      host = DkImageFormat_RGBA8_Unorm;
++      return true;
++    case 7:   // k_2_10_10_10
++    case 54:  // k_2_10_10_10_AS_16_16_16_16
++      host = DkImageFormat_RGB10A2_Unorm;
++      return true;
++    case 31:  // k_16_16_FLOAT
++      host = DkImageFormat_RG16_Float;
++      return true;
++    case 32:  // k_16_16_16_16_FLOAT
++      host = DkImageFormat_RGBA16_Float;
++      return true;
++    case 36:  // k_32_FLOAT
++      host = DkImageFormat_R32_Float;
++      return true;
++    case 37:  // k_32_32_FLOAT
++      host = DkImageFormat_RG32_Float;
++      return true;
++    default:
++      return false;
++  }
++}
++
+ ImagenDk* RenderDk::DestinoColor(uint32_t base, uint32_t formato, uint32_t pitch) {
+   if (!pitch) {
+     Rechazar(7, "destino de render con pitch 0");
+@@ -705,11 +880,16 @@ ImagenDk* RenderDk::DestinoColor(uint32_t base, uint32_t formato, uint32_t pitch
+   // The height from the pitch, as the Vulkan path (nfsmw_nativo_destinos.cpp, ObtenerDestino explains why).
+   const uint32_t alto = std::min(kAltoMaximoDestino, std::max<uint32_t>(720, (pitch + 15) & ~15u));
+   ImagenDk imagen;
++  DkImageFormat formato_host = DkImageFormat_RGBA8_Unorm;
++  if (!FormatoDestinoColorDk(formato, formato_host)) {
++    Rechazar(100 + formato, "formato de destino de render todavia no soportado");
++    return nullptr;
++  }
+   uint32_t flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
+-  if (REXCVAR_GET(nfsmw_dk_compresion_color)) {
++  if (REXCVAR_GET(nfsmw_dk_compresion_color) && formato_host == DkImageFormat_RGBA8_Unorm) {
+     flags |= DkImageFlags_HwCompression;
+   }
+-  if (!CrearImagen(imagen, DkImageType_2D, DkImageFormat_RGBA8_Unorm, pitch, alto, 1, 1, flags, "destino de color")) {
++  if (!CrearImagen(imagen, DkImageType_2D, formato_host, pitch, alto, 1, 1, flags, "destino de color")) {
+     Rechazar(8, "no se pudo crear un destino de render");
+     return nullptr;
+   }
+@@ -750,7 +930,11 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
+     Rechazar(9, "copia a una textura de tamano 0");
+     return nullptr;
+   }
+-  const DkImageFormat formato_host = profundidad ? DkImageFormat_Z24S8 : DkImageFormat_RGBA8_Unorm;
++  DkImageFormat formato_host = DkImageFormat_Z24S8;
++  if (!profundidad && !FormatoResueltaDk(formato, formato_host)) {
++    formato_host = DkImageFormat_RGBA8_Unorm;  // a depth copy's or an unknown guest format: as before
++  }
++  ++uso_resueltas_;
+   if (auto it = resueltas_.find(base); it != resueltas_.end()) {
+     Resuelta& r = it->second;
+     if (r.imagen.ancho == ancho && r.imagen.alto == alto && r.imagen.formato == formato_host) {
+@@ -759,16 +943,49 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
+       }
+       r.formato_guest = formato;
+       r.imagen.intercambio_rb = intercambio_rb;
++      r.uso = uso_resueltas_;
+       return &r;
+     }
+-    // Another size or format at the same address. Its memory and descriptors are only reused after the fence of
+-    // this slot, so nothing waits here.
++    // Another size or format at the same address: this one is kept for its own size (resueltas_otras_), and the
++    // one of the new size, if it was kept, comes back without being created again.
+     if (frontal_.pendiente && frontal_.resuelta == &r) {
+-      frontal_.pendiente = false;  // its texture goes: nothing to copy into
++      frontal_.pendiente = false;  // it moves: nothing to copy into
++    }
++    const auto vieja = std::make_tuple(base, r.imagen.ancho, r.imagen.alto, uint32_t(r.imagen.formato));
++    if (auto o = resueltas_otras_.find(vieja); o != resueltas_otras_.end()) {
++      DestruirImagen(o->second.imagen);
++      resueltas_otras_.erase(o);
+     }
+-    DestruirImagen(r.imagen);
++    const auto nueva = std::make_tuple(base, ancho, alto, uint32_t(formato_host));
++    for (;;) {
++      // Room for the old one: the least recently used other size goes (never the one about to come back).
++      uint32_t de_la_base = 0;
++      auto menos_usada = resueltas_otras_.end();
++      for (auto o = resueltas_otras_.lower_bound(std::make_tuple(base, 0u, 0u, 0u));
++           o != resueltas_otras_.end() && std::get<0>(o->first) == base; ++o) {
++        ++de_la_base;
++        if (o->first != nueva && (menos_usada == resueltas_otras_.end() || o->second.uso < menos_usada->second.uso)) {
++          menos_usada = o;
++        }
++      }
++      if (de_la_base < kOtrasPorBase || menos_usada == resueltas_otras_.end()) {
++        break;
++      }
++      DestruirImagen(menos_usada->second.imagen);
++      resueltas_otras_.erase(menos_usada);
++    }
++    resueltas_otras_.emplace(vieja, std::move(r));
+     resueltas_.erase(it);
+     SombraMinimoResueltaEscrita(base);
++    if (auto o = resueltas_otras_.find(nueva); o != resueltas_otras_.end()) {
++      Resuelta vuelta = std::move(o->second);
++      resueltas_otras_.erase(o);
++      vuelta.formato_guest = formato;
++      vuelta.imagen.intercambio_rb = intercambio_rb;
++      vuelta.uso = uso_resueltas_;
++      ++generacion_texturas_;  // that address is sampled from this image again
++      return &resueltas_.emplace(base, std::move(vuelta)).first->second;
++    }
+   }
+   Resuelta r;
+   // A depth texture has the depth targets' flags (resolves without copy swap their images).
+@@ -781,14 +998,39 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
+     return nullptr;
+   }
+   r.formato_guest = formato;
++  r.uso = uso_resueltas_;
+   r.imagen.intercambio_rb = intercambio_rb;
++  // Cleared once: a resolve that covers only part of it (a sub-rectangle, a narrower one) left the rest as whatever
++  // the memory held, sampled as colored noise.
++  r.imagen.borrado_z = 1.0f;
++  r.imagen.borrado_estencil = 0;
++  std::fill(std::begin(r.imagen.borrado_color), std::end(r.imagen.borrado_color), 0.0f);
++  r.imagen.borrado_pendiente = true;
++  HacerBorradoPendiente(r.imagen);
+   REXLOG_INFO("[deko3d] textura resuelta en {:08X}, {}x{}, formato {}{}", base, ancho, alto, formato,
+               profundidad ? " (profundidad)" : "");
+   ++generacion_texturas_;  // that address is now sampled from the resolved texture
+   return &resueltas_.emplace(base, std::move(r)).first->second;
+ }
+ 
+-const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion) {
++uint32_t RenderDk::AnchoResuelta(uint32_t base, int32_t x0, uint32_t ancho_resolve, uint32_t pitch,
++                                 uint32_t alto) const {
++  if (!(x0 == 0 && ancho_resolve < pitch && ancho_resolve + 32 > pitch)) {
++    return pitch;
++  }
++  if (const auto it = resueltas_.find(base);
++      it != resueltas_.end() && it->second.imagen.ancho == pitch && it->second.imagen.alto == alto) {
++    return pitch;
++  }
++  const auto o = resueltas_otras_.lower_bound(std::make_tuple(base, pitch, alto, 0u));
++  if (o != resueltas_otras_.end() && std::get<0>(o->first) == base && std::get<1>(o->first) == pitch &&
++      std::get<2>(o->first) == alto) {
++    return pitch;
++  }
++  return ancho_resolve;
++}
++
++const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion, uint32_t ancho, uint32_t alto) {
+   if (frontal_.pendiente && direccion == frontal_.base) {
+     MaterializarFrontal();  // a draw samples the front buffer: it gets the copy now
+   } else if (frontal_obsoleta_ && direccion == frontal_obsoleta_) {
+@@ -802,10 +1044,20 @@ const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion) {
+     }
+   }
+   const auto it = resueltas_.find(direccion);
+-  if (it == resueltas_.end() || !it->second.escrita) {
+-    return nullptr;
++  const bool actual = it != resueltas_.end() && it->second.escrita;
++  // A fetch of another size than the address's last resolve: the image of its size, if one was kept.
++  if (ancho && alto && (!actual || it->second.imagen.ancho != ancho || it->second.imagen.alto != alto)) {
++    for (auto o = resueltas_otras_.lower_bound(std::make_tuple(direccion, ancho, alto, 0u));
++         o != resueltas_otras_.end() && std::get<0>(o->first) == direccion && std::get<1>(o->first) == ancho &&
++         std::get<2>(o->first) == alto;
++         ++o) {
++      if (o->second.escrita) {
++        o->second.uso = ++uso_resueltas_;
++        return &o->second.imagen;
++      }
++    }
+   }
+-  return &it->second.imagen;
++  return actual ? &it->second.imagen : nullptr;
+ }
+ 
+ // ---- Copies (resolve and clear)
+@@ -906,8 +1158,8 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+   }
+   const uint32_t info_color = reg.rb_color_info[origen];
+   const uint32_t formato_color = (info_color >> 16) & 0xF;
+-  if (formato_color != uint32_t(xenos::ColorRenderTargetFormat::k_8_8_8_8) &&
+-      formato_color != uint32_t(xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA)) {
++  DkImageFormat formato_color_host;
++  if (!FormatoDestinoColorDk(formato_color, formato_color_host)) {
+     return Rechazar(100 + formato_color, "formato de destino de render todavia no soportado");
+   }
+   int32_t x0, y0, x1, y1;
+@@ -925,31 +1177,72 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+     Resuelta* resuelta = nullptr;
+     uint32_t dx = 0, dy = 0;
+     uint32_t base_resuelta = 0;
+-    if ((info_destino >> 3) & 0x1) {
+-      Rechazar(3, "copia a textura 3D o array: todavia no");
+-    } else if (formato_destino != uint32_t(xenos::ColorFormat::k_8_8_8_8) &&
+-               formato_destino != uint32_t(xenos::ColorFormat::k_8_8_8_8_A) &&
+-               formato_destino != uint32_t(xenos::ColorFormat::k_8_8_8_8_AS_16_16_16_16)) {
++    // A copy into one slice of a 3D or array texture (copy_dest_array, the slice in bits 4-6): Dead Space 2 builds its
++    // 32x32x32 color grading LUT that way every frame, 8 slices per destination base. Each slice is kept as a
++    // resolved texture at base + slice * slice size, so the volume's slices have consecutive keys (texturas.cpp puts
++    // them together as a 3D image). Only whole slices from the origin.
++    const bool capa = (info_destino >> 3) & 0x1;
++    if (capa && ((x0 & 31) || (y0 & 31))) {
++      Rechazar(3, "copia a una capa de textura 3D o array desde un rectangulo desplazado: todavia no");
++    } else if (DkImageFormat formato_copia; !FormatoResueltaDk(formato_destino, formato_copia)) {
+       Rechazar(200 + formato_destino, "formato de copia todavia no soportado");
+     } else {
+       const uint32_t pitch_destino = reg.rb_copy_dest_pitch & 0x3FFF;
+       const uint32_t alto_destino = (reg.rb_copy_dest_pitch >> 16) & 0x3FFF;
+-      // 4 bytes per texel: the base in multiples of 32 texels (GetResolveInfo).
+-      const uint32_t base_x = uint32_t(x0) & ~uint32_t(31);
+-      const uint32_t base_y = uint32_t(y0) & ~uint32_t(31);
+-      const uint32_t base = reg.rb_copy_dest_base + uint32_t(DesplazamientoMosaico2D(int32_t(base_x), int32_t(base_y),
+-                                                                                     pitch_destino, 2));
+-      dx = uint32_t(x0) - base_x;
+-      dy = uint32_t(y0) - base_y;
++      // The rectangle lands at its own position in the texture at the copy's base. The emulation (GetResolveInfo)
++      // moves the base to the 32-texel tile that holds the rectangle, which in guest memory is the same bytes; here
++      // textures are images keyed by base, so that made another texture the game never samples (Dead Space 2 resolves
++      // a sub-rectangle of its 640x360 blur target in the boss fight: the real texture kept garbage).
++      uint32_t base = reg.rb_copy_dest_base;
++      if (capa) {
++        base += ((info_destino >> 4) & 0x7) * pitch_destino * alto_destino * 4;
++      }
++      dx = uint32_t(x0);
++      dy = uint32_t(y0);
++      // Predicated tiling (Condemned renders 1280x720 as two 640-wide EDRAM tiles): Direct3D resolves each screen tile
++      // with the copy base moved to the 32x32 texel tile that holds it, and the rectangle starts at 0 in every tile
++      // (window offset -640). An address inside a texture already resolved with the same pitch and format is that
++      // texture, at that tile's position: the second half went into an image of its own and the front buffer showed
++      // the first half stretched over the screen.
++      if (!capa) {
++        uint32_t bpp = 0;
++        switch (formato_destino) {
++          // Bytes per texel in guest memory, for the formats FormatoResueltaDk takes.
++          case 4: bpp = 2; break;                                                     // 5_6_5
++          case 6: case 8: case 50: case 7: case 54: case 31: case 36: bpp = 4; break;  // 8_8_8_8, 2_10_10_10, ...
++          case 32: case 37: bpp = 8; break;                                           // 16_16_16_16_FLOAT, 32_32_FLOAT
++          default: break;
++        }
++        const uint32_t b = base & 0x1FFFFFFF;
++        if (bpp && pitch_destino >= 32 && !(pitch_destino & 31) && !resueltas_.count(b)) {
++          const uint32_t bytes_tile = 32 * 32 * bpp, por_fila = pitch_destino / 32;
++          const uint32_t filas = (alto_destino + 31) / 32;
++          for (const auto& [tb, r] : resueltas_) {
++            if (tb >= b || r.formato_guest != formato_destino || r.imagen.ancho != pitch_destino ||
++                r.imagen.alto != alto_destino) {
++              continue;
++            }
++            const uint32_t delta = b - tb;
++            if (delta % bytes_tile || delta / bytes_tile >= por_fila * filas) continue;
++            const uint32_t indice = delta / bytes_tile;
++            dx += (indice % por_fila) * 32;
++            dy += (indice / por_fila) * 32;
++            base = (base & ~0x1FFFFFFFu) | tb;
++            break;
++          }
++        }
++      }
+       base_resuelta = base & 0x1FFFFFFF;
+       // The copy destination gives the texture's pitch (a multiple of 32 texels) and its real height, not its width.
+       // A resolve from the left edge that is narrower than the pitch by less than 32 texels is the whole texture and
+       // the rest is padding: the texture is created at that width, or it is sampled across the padding too (with
+       // nfsmw_resolucion_interna = escena_960x540 the 240-wide bloom lived in a 256-wide texture and the bloom,
+       // shadows and reflections came out shifted to the left). At 1280x720 every resolved width is a multiple of 32.
++      // Dead Space 2's final fight resolves boxes around its ghosts from the left edge (0 to 1264) into its full-size
++      // textures: made 1264 wide, they went into an image of their own while the shaders, fetching 1280x720, read the
++      // older full one (the scene, the ghost and its mask from another box). AnchoResuelta keeps those in the full one.
+       const uint32_t ancho_resolve = uint32_t(x1 - x0);
+-      const uint32_t ancho_textura =
+-          x0 == 0 && ancho_resolve < pitch_destino && ancho_resolve + 32 > pitch_destino ? ancho_resolve : pitch_destino;
++      const uint32_t ancho_textura = AnchoResuelta(base & 0x1FFFFFFF, x0, ancho_resolve, pitch_destino, alto_destino);
+       resuelta = ObtenerResuelta(base & 0x1FFFFFFF, ancho_textura, alto_destino, formato_destino,
+                                  (info_destino >> 24) & 0x1, false);
+     }
+@@ -967,10 +1260,23 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+       // nfsmw_nativo_frontal_perezoso: the whole scene to the front buffer of the last Swap, not read back.
+       const int32_t maximo_lectura = REXCVAR_GET(nfsmw_nativo_leer_resueltas_texels);
+       const bool se_lee = maximo_lectura > 0 && uint64_t(ancho) * alto <= uint64_t(maximo_lectura);
+-      static const bool frontal_perezoso = REXCVAR_GET(nfsmw_nativo_frontal_perezoso);
+-      const bool frontal = frontal_perezoso && !frontal_apagado_ && base_resuelta == ultimo_frontal_ && !encoger &&
+-                           !se_lee && x0 == 0 && y0 == 0 && dx == 0 && dy == 0 && ancho == resuelta->imagen.ancho &&
+-                           alto == resuelta->imagen.alto;
++      const bool frontal_perezoso = REXCVAR_GET(nfsmw_nativo_frontal_perezoso);  // read each time: the game can switch it (ds2 safe mode)
++      const int32_t exp_color = int32_t(info_color << 6) >> 26;
++      const int32_t exp_copia = int32_t(info_destino << 10) >> 26;
++      const int32_t exp_neto = exp_color + exp_copia;
++      const float escala_rgb = exp_neto ? std::ldexp(1.0f, exp_neto) : 1.0f;
++      const float escala_a = (formato_color == 3 || formato_color == 12) ? 1.0f : escala_rgb;
++      if (exp_neto) {
++        static uint32_t exp_logs = 0;
++        if (exp_logs < 8) {
++          ++exp_logs;
++          REXLOG_INFO("[deko3d] exp_bias en copia: c_fmt={} d_fmt={} color_exp={} copy_exp={} -> escala_rgb={:.5f}",
++                      formato_color, formato_destino, exp_color, exp_copia, escala_rgb);
++        }
++      }
++      const bool frontal = frontal_perezoso && !frontal_apagado_ && !exp_neto && base_resuelta == ultimo_frontal_ &&
++                           !encoger && !se_lee && x0 == 0 && y0 == 0 && dx == 0 && dy == 0 &&
++                           ancho == resuelta->imagen.ancho && alto == resuelta->imagen.alto;
+       // What the resolve reads must be there: the useful area grows to it, a pending clear is done, the band too.
+       if (y1 > 0) {
+         destino_render->alto_usado =
+@@ -994,7 +1300,8 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         // On the 3D engine, except the shrink (a linear blit) and the small resolves the game reads back (their
+         // read-back is a copy engine transfer: both go there, one after the other, with no barrier between).
+         if (encoger || se_lee ||
+-            !Copiar3D(*destino_render, uint32_t(x0), uint32_t(y0), ancho, alto, resuelta->imagen, dx, dy)) {
++            !Copiar3D(*destino_render, uint32_t(x0), uint32_t(y0), ancho, alto, resuelta->imagen, dx, dy, nullptr,
++                      false, escala_rgb, escala_a)) {
+           MarcarGpu(kGpuCopias);
+           AntesDeTransferir();
+           if (encoger) {
+@@ -1011,6 +1318,9 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         ++resuelta->imagen.version;
+         SombraMinimoResueltaEscrita(base_resuelta);
+         ++copias_;
++        if (volcando_) {
++          VolcarResuelta(resuelta->imagen, base_resuelta, resuelta->formato_guest);
++        }
+         if (encoger) {
+           LeerResuelta(reg, resuelta->imagen, x0, y0, dx, dy, cabe_ancho, cabe_alto);
+         } else {
+@@ -1021,7 +1331,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+     }
+   }
+   // nfsmw_nativo_saltar_borrados_repetidos: the target already holds that value and nothing has been drawn since.
+-  static const bool saltar_repetidos = REXCVAR_GET(nfsmw_nativo_saltar_borrados_repetidos);
++  const bool saltar_repetidos = REXCVAR_GET(nfsmw_nativo_saltar_borrados_repetidos);  // read each time: the game can switch it (ds2 safe mode)
+   if (borrar_color && saltar_repetidos) {
+     const uint64_t valor = uint64_t(reg.rb_color_clear) | (uint64_t(reg.rb_color_clear_lo) << 32);
+     const auto it = borrado_previo_.find(destino_render->serie);
+@@ -1030,6 +1340,17 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+       borrar_color = false;
+     }
+   }
++  if (borrar_color && RectanguloParcial(*destino_render, x0, y0, x1, y1)) {
++    // Only the copy's rectangle (Direct3D's clear with its own box): the rest of the target keeps what it has.
++    const uint64_t valor = uint64_t(reg.rb_color_clear) | (uint64_t(reg.rb_color_clear_lo) << 32);
++    float color[4];
++    for (uint32_t j = 0; j < 4; ++j) {
++      color[j] = float((valor >> (j * 8)) & 0xFF) * (1.0f / 255.0f);
++    }
++    BorrarRectangulo(*destino_render, x0, y0, x1, y1, color, 0.0f, 0);
++    ++borrados_;
++    borrar_color = false;
++  }
+   if (borrar_color) {
+     const uint64_t valor = uint64_t(reg.rb_color_clear) | (uint64_t(reg.rb_color_clear_lo) << 32);
+     borrado_previo_[destino_render->serie] = {valor, dibujados_};
+@@ -1040,9 +1361,14 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+     // painted from it, and a later clear makes this one unnecessary.
+     destino_render->borrado_pendiente = true;
+     ++borrados_;
+-    static const bool aplazar = REXCVAR_GET(nfsmw_dk_borrado_color_aplazado);
++    const bool aplazar = REXCVAR_GET(nfsmw_dk_borrado_color_aplazado);  // read each time: the game can switch it (ds2 safe mode)
+     if (aplazar) {
+       ++borrados_aplazados_;
++      // The target may be bound in the current pass, and a draw with the same targets does not bind them again: the
++      // pass ends here so the next draw goes through EmpezarPase, which does the clear. Without it the clear waited for
++      // the resolve and wiped what had been drawn since (Dead Space 2's decompression scene: some particles bind the
++      // G-buffer before its clear, then the whole G-buffer pass was cleared away at its resolve).
++      g_.pase_valido = false;
+     } else {
+       HacerBorradoPendiente(*destino_render);
+     }
+@@ -1060,8 +1386,17 @@ void RenderDk::BorrarProfundidad(const RegistrosCopia& reg, uint32_t pitch) {
+     return;
+   }
+   SombraMinimoAntesDeBorrar(*profundidad);
++  const bool solo_estencil = (reg.rb_copy_control & kCopiaSoloEstencil) != 0;
++  if (int32_t x0, y0, x1, y1; Rectangulo(reg, pitch, x0, y0, x1, y1) &&
++                              (solo_estencil || RectanguloParcial(*profundidad, x0, y0, x1, y1))) {
++    // Only the copy's rectangle, as for color (Copiar); a stencil-only clear that way too, whatever its size.
++    BorrarRectangulo(*profundidad, x0, y0, x1, y1, nullptr, float(reg.rb_depth_clear >> 8) / 16777215.0f,
++                     uint8_t(reg.rb_depth_clear & 0xFF), solo_estencil);
++    ++borrados_profundidad_;
++    return;
++  }
+   profundidad->contenido_invalido = false;  // cleared: what a swap took away is no longer needed
+-  static const bool saltar_repetidos = REXCVAR_GET(nfsmw_nativo_saltar_borrados_repetidos);
++  const bool saltar_repetidos = REXCVAR_GET(nfsmw_nativo_saltar_borrados_repetidos);  // read each time: the game can switch it (ds2 safe mode)
+   EstadoBorrado& previo = borrado_previo_[profundidad->serie];
+   if (saltar_repetidos && previo.dibujos == dibujados_ && previo.valor == reg.rb_depth_clear) {
+     ++borrados_saltados_;
+@@ -1072,9 +1407,10 @@ void RenderDk::BorrarProfundidad(const RegistrosCopia& reg, uint32_t pitch) {
+   profundidad->borrado_z = float(reg.rb_depth_clear >> 8) / 16777215.0f;
+   profundidad->borrado_estencil = uint8_t(reg.rb_depth_clear & 0xFF);
+   profundidad->borrado_pendiente = true;
+-  static const bool aplazar = REXCVAR_GET(nfsmw_dk_borrado_z_aplazado);
++  const bool aplazar = REXCVAR_GET(nfsmw_dk_borrado_z_aplazado);  // read each time: the game can switch it (ds2 safe mode)
+   if (aplazar) {
+     ++borrados_aplazados_;  // done when the target is next bound (EmpezarPase), copied or swapped
++    g_.pase_valido = false;  // even if it is bound now (see Copiar)
+     return;
+   }
+   HacerBorradoPendiente(*profundidad);
+@@ -1100,8 +1436,82 @@ void RenderDk::HacerBorradoPendiente(ImagenDk& destino) {
+   OlvidarEstado();
+ }
+ 
++void RenderDk::HacerBytesProfundidad(const ImagenDk& profundidad, uint32_t base, const ImagenDk& resuelta, int32_t x0,
++                                     int32_t y0, uint32_t ancho, uint32_t alto, uint32_t dx, uint32_t dy) {
++  BytesProfundidad& b = bytes_profundidad_[base];
++  b.version = UINT64_MAX;
++  const bool nueva = !b.imagen.viva || b.imagen.ancho != resuelta.ancho || b.imagen.alto != resuelta.alto;
++  if (nueva) {
++    if (b.imagen.viva) {
++      DestruirImagen(b.imagen);
++    }
++    if (!CrearImagen(b.imagen, DkImageType_2D, DkImageFormat_RGBA8_Unorm, resuelta.ancho, resuelta.alto, 1, 1,
++                     DkImageFlags_UsageRender, "profundidad en bytes")) {
++      return;
++    }
++    REXLOG_INFO("[deko3d] resuelta de profundidad en {:08X} ({}x{}) leida como color: sus bytes (estencil en X) en "
++                "una imagen aparte",
++                base, resuelta.ancho, resuelta.alto);
++  }
++  bool ok;
++  if (nueva && int32_t(dx) == x0 && int32_t(dy) == y0) {
++    // New: all the target holds, at the same place (a partial resolve leaves the rest as an earlier one had it).
++    ok = Copiar3D(profundidad, 0, 0, std::min(profundidad.ancho, b.imagen.ancho),
++                  std::min(profundidad.alto, b.imagen.alto), b.imagen, 0, 0, nullptr, true);
++  } else {
++    ok = Copiar3D(profundidad, uint32_t(x0), uint32_t(y0), ancho, alto, b.imagen, dx, dy, nullptr, true);
++  }
++  if (ok) {
++    b.version = resuelta.version + 1;  // CopiarProfundidad counts this resolve right after
++  }
++}
++
++void RenderDk::BorrarRectangulo(ImagenDk& destino, int32_t x0, int32_t y0, int32_t x1, int32_t y1, const float* color,
++                                float z, uint8_t estencil, bool solo_estencil) {
++  x0 = std::max(x0, 0);
++  y0 = std::max(y0, 0);
++  x1 = std::min(x1, int32_t(destino.ancho));
++  y1 = std::min(y1, int32_t(destino.alto));
++  if (x1 <= x0 || y1 <= y0) {
++    return;
++  }
++  AntesDeCambiarDestino(&destino);
++  AsegurarTrabajo();
++  EmitirCieloPendiente();
++  HacerBorradoPendiente(destino);         // a whole clear still pending goes first
++  RestaurarContenido(destino, false);     // the rest of the target must hold its content
++  CompletarBanda(destino, destino.alto, false, 0);
++  AntesDe3D();
++  MarcarGpu(kGpuBorrados);
++  DkCmdBuf cmd = nucleo_.comandos();
++  const DkImageView vista = VistaCompleta(destino.imagen);
++  if (destino.profundidad) {
++    dkCmdBufBindRenderTargets(cmd, nullptr, 0, &vista);
++  } else {
++    dkCmdBufBindRenderTarget(cmd, &vista, nullptr);
++  }
++  const DkScissor tijera = {uint32_t(x0), uint32_t(y0), uint32_t(x1 - x0), uint32_t(y1 - y0)};
++  dkCmdBufSetScissors(cmd, 0, &tijera, 1);
++  if (destino.profundidad) {
++    dkCmdBufClearDepthStencil(cmd, !solo_estencil, z, 0xFF, estencil);
++  } else {
++    dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, color[0], color[1], color[2], color[3]);
++  }
++  borrado_previo_.erase(destino.serie);
++  OlvidarEstado();
++  g_.pase_valido = false;
++  g_.valido = false;  // the scissor is the clear's
++  const uint64_t clave = (uint64_t(destino.profundidad) << 63) | (uint64_t(uint32_t(x0)) << 42) |
++                         (uint64_t(uint32_t(y0)) << 28) | (uint64_t(uint32_t(x1)) << 14) | uint32_t(y1);
++  if (borrados_rectangulo_vistos_.size() < 512 && borrados_rectangulo_vistos_.insert(clave).second) {
++    REXLOG_INFO("[deko3d] clear of a rectangle only: {} {}x{} ({},{})-({},{})",
++                destino.profundidad ? (solo_estencil ? "stencil" : "depth") : "color", destino.ancho, destino.alto, x0,
++                y0, x1, y1);
++  }
++}
++
+ uint32_t RenderDk::AltoDeBorrado(const ImagenDk& destino) const {
+-  static const bool area_util = REXCVAR_GET(nfsmw_dk_borrar_area_util);
++  const bool area_util = REXCVAR_GET(nfsmw_dk_borrar_area_util);  // read each time: the game can switch it (ds2 safe mode)
+   if (!area_util || !destino.alto_usado) {
+     return destino.alto;
+   }
+@@ -1241,18 +1651,14 @@ void RenderDk::CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool
+   }
+   const uint32_t pitch_destino = reg.rb_copy_dest_pitch & 0x3FFF;
+   const uint32_t alto_destino = (reg.rb_copy_dest_pitch >> 16) & 0x3FFF;
+-  const uint32_t base_x = uint32_t(x0) & ~uint32_t(31);
+-  const uint32_t base_y = uint32_t(y0) & ~uint32_t(31);
+-  const uint32_t base =
+-      (reg.rb_copy_dest_base + uint32_t(DesplazamientoMosaico2D(int32_t(base_x), int32_t(base_y), pitch_destino, 2))) &
+-      0x1FFFFFFF;
+-  const uint32_t dx = uint32_t(x0) - base_x;
+-  const uint32_t dy = uint32_t(y0) - base_y;
++  // At its own position in the texture at the copy's base, as for color (Copiar).
++  const uint32_t base = reg.rb_copy_dest_base & 0x1FFFFFFF;
++  const uint32_t dx = uint32_t(x0);
++  const uint32_t dy = uint32_t(y0);
+   const uint32_t formato_textura = ((info >> 16) & 0x1) ? 23 : 22;  // k_24_8_FLOAT : k_24_8
+   // Its width as for color (the pitch is padded to 32 texels; see Copiar).
+   const uint32_t ancho_resolve = uint32_t(x1 - x0);
+-  const uint32_t ancho_textura =
+-      x0 == 0 && ancho_resolve < pitch_destino && ancho_resolve + 32 > pitch_destino ? ancho_resolve : pitch_destino;
++  const uint32_t ancho_textura = AnchoResuelta(base, x0, ancho_resolve, pitch_destino, alto_destino);
+   Resuelta* resuelta = ObtenerResuelta(base, ancho_textura, alto_destino, formato_textura, false, true);
+   if (!resuelta) {
+     return;
+@@ -1273,7 +1679,11 @@ void RenderDk::CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool
+   }
+   HacerBorradoPendiente(*profundidad);
+   CompletarBanda(*profundidad, uint32_t(std::max(y1, 0)), false, 0);
+-  static const bool sin_copia = REXCVAR_GET(nfsmw_nativo_resolver_sin_copia);
++  // Read as color bytes somewhere (BytesProfundidad): made now, from the target, with the version this resolve gets.
++  if (bases_bytes_profundidad_.count(base)) {
++    HacerBytesProfundidad(*profundidad, base, resuelta->imagen, x0, y0, ancho, alto, dx, dy);
++  }
++  const bool sin_copia = REXCVAR_GET(nfsmw_nativo_resolver_sin_copia);  // read each time: the game can switch it (ds2 safe mode)
+   const bool entero = x0 == 0 && y0 == 0 && dx == 0 && dy == 0 && ancho == profundidad->ancho &&
+                       alto == profundidad->alto && resuelta->imagen.ancho == profundidad->ancho &&
+                       resuelta->imagen.alto == profundidad->alto && resuelta->imagen.formato == profundidad->formato;
+@@ -1302,6 +1712,9 @@ void RenderDk::CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool
+   ++resuelta->imagen.version;
+   SombraMinimoResueltaEscrita(base);
+   ++copias_;
++  if (volcando_) {
++    VolcarResuelta(resuelta->imagen, base, resuelta->formato_guest);
++  }
+   OlvidarEstado();
+ }
+ 
+@@ -1516,7 +1929,12 @@ const ImagenDk* RenderDk::CompaneraSombraCoches(bool capaz, uint32_t ps) {
+ void RenderDk::LeerResuelta(const RegistrosCopia& reg, const ImagenDk& imagen, int32_t x0, int32_t y0, uint32_t dx,
+                             uint32_t dy, uint32_t ancho, uint32_t alto) {
+   const int32_t maximo = REXCVAR_GET(nfsmw_nativo_leer_resueltas_texels);
+-  if (maximo <= 0 || uint64_t(ancho) * alto > uint64_t(maximo) || imagen.formato != DkImageFormat_RGBA8_Unorm) {
++  // Any 4-byte texel: written back as whole words (GpuSwap), the R/B swap only for 8_8_8_8 (EscribirLecturas). Dead
++  // Space 2's exposure reads a 64x8 32_FLOAT resolve; without it the game computed its exposure from stale memory and
++  // dark scenes came out white.
++  if (maximo <= 0 || uint64_t(ancho) * alto > uint64_t(maximo) ||
++      (imagen.formato != DkImageFormat_RGBA8_Unorm && imagen.formato != DkImageFormat_R32_Float &&
++       imagen.formato != DkImageFormat_RGB10A2_Unorm && imagen.formato != DkImageFormat_RG16_Float)) {
+     return;
+   }
+   LecturasRanura& l = lecturas_[trabajo_ % kRanuras];
+@@ -1558,7 +1976,10 @@ void RenderDk::EscribirLecturas(uint32_t ranura) {
+   for (const LecturaDk& p : l.pendientes) {
+     dkMemBlockFlushCpuCache(lectura_bloque_, p.offset, p.ancho * p.alto * 4);  // what the GPU wrote, not the cache
+     const uint8_t* const datos = lectura_cpu_ + p.offset;
+-    const bool intercambio = (p.info >> 24) & 0x1;
++    // copy_dest_swap exchanges red and blue of 8-bit channels; a 32-bit float (or 10-bit) texel is one word.
++    const uint32_t formato_copia = (p.info >> 7) & 0x3F;
++    const bool ocho_bits = formato_copia == 6 || formato_copia == 8 || formato_copia == 50 || formato_copia == 4;
++    const bool intercambio = ocho_bits && ((p.info >> 24) & 0x1);
+     const uint32_t orden_copia = p.info & 0x7;  // Endian128: 0-3 as xenos::Endian
+     const auto orden = orden_copia <= 3 ? static_cast<xenos::Endian>(orden_copia) : xenos::Endian::k8in32;
+     // Each texel is a permutation of its 4 bytes (R/B swap plus GpuSwap), computed once with marked bytes.
+@@ -1670,6 +2091,17 @@ bool RenderDk::CrearShadersSalida() {
+   }
+   const deko::Compilador::Resultado color = compilador_.Compilar(false, kFsCopiaColor);
+   fs_copia_color_valido_ = color.ok && nucleo_.CargarShader(fs_copia_color_, color.dksh, "copia de color");
++  const deko::Compilador::Resultado signo = compilador_.Compilar(false, kFsCopiaSigno);
++  fs_copia_signo_valido_ = signo.ok && nucleo_.CargarShader(fs_copia_signo_, signo.dksh, "copia con signo");
++  if (!fs_copia_signo_valido_) {
++    REXLOG_ERROR("[deko3d] no se pudo compilar la copia con signo: {}", signo.log);
++  }
++  const deko::Compilador::Resultado bytes = compilador_.Compilar(false, kFsBytesProfundidad);
++  fs_bytes_profundidad_valido_ =
++      bytes.ok && nucleo_.CargarShader(fs_bytes_profundidad_, bytes.dksh, "profundidad en bytes");
++  if (!fs_bytes_profundidad_valido_) {
++    REXLOG_ERROR("[deko3d] no se pudo compilar la profundidad en bytes: {}", bytes.log);
++  }
+   const deko::Compilador::Resultado z = compilador_.Compilar(false, kFsCopiaProfundidad);
+   fs_copia_profundidad_valido_ = z.ok && nucleo_.CargarShader(fs_copia_profundidad_, z.dksh, "copia de profundidad");
+   if (!fs_copia_color_valido_ || !fs_copia_profundidad_valido_) {
+@@ -1803,6 +2235,24 @@ bool RenderDk::PintarSalida(DkImage& salida, uint32_t ancho_salida, uint32_t alt
+ }
+ 
+ bool RenderDk::Presentar(rex::ui::Presenter* presentador, const TexturaSwap& swap, uint32_t ancho, uint32_t alto) {
++  if (volcando_) {
++    TerminarVolcado();
++  }
++  if (volcado_pedido_) {
++    volcado_pedido_ = false;
++    if (!volcado_bloque_) {
++      volcado_bloque_ = nucleo_.CrearBloqueLectura(kBytesVolcado, "volcado de un fotograma");
++      volcado_cpu_ = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(volcado_bloque_));
++      volcado_gpu_ = dkMemBlockGetGpuAddr(volcado_bloque_);
++    }
++    if (volcado_bloque_) {
++      dkMemBlockFlushCpuCache(volcado_bloque_, 0, kBytesVolcado);  // nothing of it stays in the CPU's cache
++      volcando_ = true;
++      volcado_usados_ = 0;
++      volcado_.clear();
++      REXLOG_INFO("[deko3d] volcado: el proximo fotograma, cada textura resuelta a la SD");
++    }
++  }
+   RexSwitchPerfCount(0);  // the profiler's "juego N fps"
+   const uint64_t ahora = deko::AhoraNs();
+   if (ultimo_swap_ns_) {
+@@ -2224,7 +2674,86 @@ void RenderDk::InformeDelPerfil() {
+ 
+ // ---- Statistics for the system's report
+ 
+-void RenderDk::EstadisticasOclusion(uint64_t valores[5]) const { std::fill(valores, valores + 5, 0); }
++// ---- Occlusion queries
++
++void RenderDk::EmpezarOclusion(uint32_t base) {
++  LeerOclusionesTerminadas();
++  // Every pair may still be waited for (the GPU far behind): this query is not counted, the game gets "visible".
++  if (oclusion_pendientes_.size() + oclusion_abiertas_.size() + 1 >= kParesOclusion) {
++    ++oclusion_stats_[1];
++    oclusion_abiertas_.erase(base);
++    return;
++  }
++  AsegurarTrabajo();
++  ConsultaDk c;
++  c.par = oclusion_siguiente_;
++  c.dibujados = dibujados_;
++  oclusion_siguiente_ = (oclusion_siguiente_ + 1) % kParesOclusion;
++  dkCmdBufReportCounter(nucleo_.comandos(), DkCounter_SamplesPassed, oclusion_gpu_ + uint64_t(c.par) * 32);
++  oclusion_abiertas_[base] = c;
++}
++
++uint64_t RenderDk::TerminarOclusionAsincrona(uint32_t base) {
++  const auto it = oclusion_abiertas_.find(base);
++  if (it == oclusion_abiertas_.end()) {
++    return 0;
++  }
++  ConsultaDk c = it->second;
++  oclusion_abiertas_.erase(it);
++  // Its box was not drawn (a shader the library lacks, a skipped draw): no count, the game sees it visible.
++  if (dibujados_ == c.dibujados || !nucleo_.TrabajoAbierto()) {
++    return 0;
++  }
++  dkCmdBufReportCounter(nucleo_.comandos(), DkCounter_SamplesPassed, oclusion_gpu_ + uint64_t(c.par) * 32 + 16);
++  c.ticket = ++oclusion_ticket_;
++  c.trabajo = trabajo_;
++  oclusion_pendientes_.push_back(c);
++  ++oclusion_stats_[0];
++  return c.ticket;
++}
++
++bool RenderDk::ResultadoOclusion(uint64_t ticket, uint64_t& muestras) {
++  LeerOclusionesTerminadas();
++  const auto it = oclusion_listas_.find(ticket);
++  if (it == oclusion_listas_.end()) {
++    return false;
++  }
++  muestras = it->second;
++  oclusion_listas_.erase(it);
++  ++oclusion_stats_[2];
++  oclusion_stats_[3] += muestras;
++  oclusion_stats_[4] = std::max(oclusion_stats_[4], muestras);
++  return true;
++}
++
++void RenderDk::EnviarOclusiones() {
++  if (nucleo_.TrabajoAbierto() && !oclusion_pendientes_.empty() && oclusion_pendientes_.back().trabajo == trabajo_) {
++    CerrarTrabajo();  // the next draw opens another
++  }
++}
++
++void RenderDk::LeerOclusionesTerminadas() {
++  while (!oclusion_pendientes_.empty()) {
++    const ConsultaDk& c = oclusion_pendientes_.front();
++    if ((nucleo_.TrabajoAbierto() && c.trabajo == trabajo_) || !nucleo_.TrabajoTerminado(c.trabajo)) {
++      break;
++    }
++    dkMemBlockFlushCpuCache(oclusion_bloque_, c.par * 32, 32);
++    uint64_t inicio = 0, fin = 0;
++    std::memcpy(&inicio, oclusion_cpu_ + size_t(c.par) * 32, 8);
++    std::memcpy(&fin, oclusion_cpu_ + size_t(c.par) * 32 + 16, 8);
++    oclusion_listas_[c.ticket] = fin >= inicio ? fin - inicio : 0;
++    oclusion_pendientes_.pop_front();
++  }
++  // Tickets the system gave up on (it answered "visible" after waiting too long): forgotten.
++  if (oclusion_listas_.size() > kParesOclusion) {
++    for (auto it = oclusion_listas_.begin(); it != oclusion_listas_.end();) {
++      it = it->first + kParesOclusion < oclusion_ticket_ ? oclusion_listas_.erase(it) : std::next(it);
++    }
++  }
++}
++
++void RenderDk::EstadisticasOclusion(uint64_t valores[5]) const { std::copy(oclusion_stats_, oclusion_stats_ + 5, valores); }
+ 
+ EstadisticasDibujos RenderDk::EstadisticasDeDibujos() const {
+   EstadisticasDibujos e;
+@@ -2286,4 +2815,186 @@ std::unique_ptr<DestinosNativos> CrearDestinosDeko3d(deko::ProveedorDeko3d* prov
+   return std::make_unique<RenderDk>(*proveedor, memoria, hooks);
+ }
+ 
++
++// ---- The frame dump (PedirVolcado)
++
++void RenderDk::VolcarResuelta(const ImagenDk& imagen, uint32_t base, uint32_t formato_guest) {
++  uint32_t bpp = 0;
++  switch (imagen.formato) {
++    case DkImageFormat_RGBA8_Unorm:
++    case DkImageFormat_RGB10A2_Unorm:
++    case DkImageFormat_R32_Float:
++    case DkImageFormat_RG16_Float:
++    case DkImageFormat_Z24S8:
++      bpp = 4;
++      break;
++    case DkImageFormat_RGBA16_Float:
++    case DkImageFormat_RG32_Float:
++      bpp = 8;
++      break;
++    default:
++      return;
++  }
++  const uint32_t bytes = imagen.ancho * imagen.alto * bpp;
++  if (volcado_.size() >= 64 || volcado_usados_ + bytes > kBytesVolcado) {
++    return;
++  }
++  AntesDeTransferir();
++  const DkImageView vista = VistaCompleta(imagen.imagen);
++  const DkImageRect rect = {0, 0, 0, imagen.ancho, imagen.alto, 1};
++  const DkCopyBuf destino = {volcado_gpu_ + volcado_usados_, imagen.ancho * bpp, bytes};
++  dkCmdBufCopyImageToBuffer(nucleo_.comandos(), &vista, &rect, &destino, 0);
++  volcado_.push_back({volcado_usados_, imagen.ancho, imagen.alto, bpp, base, formato_guest, imagen.formato});
++  volcado_usados_ += (bytes + 255) & ~255u;
++}
++
++void RenderDk::TerminarVolcado() {
++  volcando_ = false;
++  CerrarTrabajo();
++  proveedor_.dispositivo().EsperarInactiva();
++  dkMemBlockFlushCpuCache(volcado_bloque_, 0, std::max<uint32_t>(volcado_usados_, 256));  // what the GPU wrote
++  char nombre[128];
++  std::snprintf(nombre, sizeof(nombre), "volcado_%02u", volcados_++);
++  const std::filesystem::path carpeta = rex::filesystem::GetExecutableFolder() / nombre;
++  std::error_code ec;
++  std::filesystem::create_directories(carpeta, ec);
++  // The bytes are copied out here (the block is reused by the next dump); converting and writing them go to a thread of
++  // their own, so the ring thread (and the game waiting on it) does not stop for the SD card.
++  std::vector<std::vector<uint8_t>> copias(volcado_.size());
++  for (size_t n = 0; n < volcado_.size(); ++n) {
++    const EntradaVolcado& e = volcado_[n];
++    copias[n].assign(volcado_cpu_ + e.offset, volcado_cpu_ + e.offset + size_t(e.ancho) * e.alto * e.bpp);
++  }
++  REXLOG_INFO("[deko3d] volcado: {} texturas resueltas copiadas, se escriben en {}", volcado_.size(), carpeta.string());
++  EncolarEscrituraSd([entradas = std::move(volcado_), copias = std::move(copias), carpeta]() {
++  char nombre[128];
++  for (size_t n = 0; n < entradas.size(); ++n) {
++    const EntradaVolcado& e = entradas[n];
++    const uint8_t* datos = copias[n].data();
++    const size_t texels = size_t(e.ancho) * e.alto;
++    std::vector<float> c(texels * 4, 0.0f);
++    bool alfa = false;
++    for (size_t i = 0; i < texels; ++i) {
++      float* t = &c[i * 4];
++      uint32_t v = 0;
++      std::memcpy(&v, datos + i * e.bpp, 4);
++      switch (e.formato) {
++        case DkImageFormat_RGBA8_Unorm:
++          for (int k = 0; k < 4; ++k) t[k] = float((v >> (8 * k)) & 0xFF) / 255.0f;
++          alfa = true;
++          break;
++        case DkImageFormat_RGB10A2_Unorm:
++          for (int k = 0; k < 3; ++k) t[k] = float((v >> (10 * k)) & 0x3FF) / 1023.0f;
++          t[3] = float(v >> 30) / 3.0f;
++          alfa = true;
++          break;
++        case DkImageFormat_R32_Float:
++          std::memcpy(&t[0], &v, 4);
++          t[1] = t[2] = t[0];
++          break;
++        case DkImageFormat_RG16_Float:
++          t[0] = MedioAFloat(uint16_t(v));
++          t[1] = MedioAFloat(uint16_t(v >> 16));
++          break;
++        case DkImageFormat_RGBA16_Float: {
++          uint16_t h[4];
++          std::memcpy(h, datos + i * 8, 8);
++          for (int k = 0; k < 4; ++k) t[k] = MedioAFloat(h[k]);
++          alfa = true;
++          break;
++        }
++        case DkImageFormat_RG32_Float:
++          std::memcpy(&t[0], datos + i * 8, 4);
++          std::memcpy(&t[1], datos + i * 8 + 4, 4);
++          break;
++        case DkImageFormat_Z24S8:
++          t[0] = float(v & 0xFFFFFF);  // normalized below by the image's range
++          t[3] = float(v >> 24) / 255.0f;
++          break;
++        default:
++          break;
++      }
++    }
++    // Floats and depth are scaled by the image's range, written in the name.
++    const bool profundidad = e.formato == DkImageFormat_Z24S8;
++    const bool flotante = e.formato == DkImageFormat_R32_Float || e.formato == DkImageFormat_RG16_Float ||
++                          e.formato == DkImageFormat_RGBA16_Float || e.formato == DkImageFormat_RG32_Float;
++    float minimo = 0.0f, maximo = 1.0f;
++    if (profundidad || flotante) {
++      minimo = profundidad ? c[0] : 0.0f;
++      maximo = profundidad ? c[0] : 1.0f;
++      for (size_t i = 0; i < texels; ++i) {
++        for (int k = 0; k < (profundidad ? 1 : 3); ++k) {
++          const float x = c[i * 4 + k];
++          if (std::isfinite(x)) {
++            minimo = std::min(minimo, x);
++            maximo = std::max(maximo, x);
++          }
++        }
++      }
++      if (profundidad) {
++        for (size_t i = 0; i < texels; ++i) c[i * 4 + 1] = c[i * 4 + 2] = c[i * 4];
++      }
++    }
++    const float escala = maximo > minimo ? 1.0f / (maximo - minimo) : 1.0f;
++    std::vector<uint8_t> bgr(texels * 3), a(texels * 3);
++    for (size_t i = 0; i < texels; ++i) {
++      for (int k = 0; k < 3; ++k) {
++        const float x = std::clamp((c[i * 4 + k] - minimo) * escala, 0.0f, 1.0f);
++        bgr[i * 3 + (2 - k)] = uint8_t(x * 255.0f + 0.5f);
++      }
++      const uint8_t al = uint8_t(std::clamp(c[i * 4 + 3], 0.0f, 1.0f) * 255.0f + 0.5f);
++      a[i * 3] = a[i * 3 + 1] = a[i * 3 + 2] = al;
++    }
++    std::snprintf(nombre, sizeof(nombre), "%02u_%08X_%ux%u_g%u%s_rango_%g_%g", unsigned(n), e.base, e.ancho, e.alto,
++                  e.formato_guest, profundidad ? "_z" : "", double(minimo), double(maximo));
++    EscribirBmp(carpeta / (std::string(nombre) + ".bmp"), e.ancho, e.alto, bgr);
++    if (alfa) {
++      EscribirBmp(carpeta / (std::string(nombre) + "_alfa.bmp"), e.ancho, e.alto, a);
++    }
++  }
++  REXLOG_INFO("[deko3d] volcado: {} texturas escritas en {}", entradas.size(), carpeta.string());
++  });
++  volcado_.clear();
++}
++
++
++// ---- Background writes to the SD card (EncolarEscrituraSd)
++
++void EncolarEscrituraSd(std::function<void()> escritura) {
++  struct Escritor {
++    std::mutex candado;
++    std::condition_variable hay;
++    std::deque<std::function<void()>> cola;
++    std::unique_ptr<rex::thread::Thread> hilo;
++  };
++  static Escritor* e = new Escritor();  // never destroyed: its thread lives as long as the process
++  {
++    std::lock_guard<std::mutex> l(e->candado);
++    e->cola.push_back(std::move(escritura));
++    if (!e->hilo) {
++      e->hilo = rex::thread::Thread::Create({}, [] {
++        for (;;) {
++          std::function<void()> tarea;
++          {
++            std::unique_lock<std::mutex> l(e->candado);
++            e->hay.wait(l, [] { return !e->cola.empty(); });
++            tarea = std::move(e->cola.front());
++            e->cola.pop_front();
++          }
++          tarea();
++        }
++      });
++      if (!e->hilo) {
++        // No thread: done here, as before.
++        auto tarea = std::move(e->cola.back());
++        e->cola.pop_back();
++        tarea();
++        return;
++      }
++    }
++  }
++  e->hay.notify_one();
++}
++
+ }  // namespace rex::x360
+diff --git a/src/x360/deko/texturas.cpp b/src/x360/deko/texturas.cpp
+index 8118904..9b4d174 100644
+--- a/src/x360/deko/texturas.cpp
++++ b/src/x360/deko/texturas.cpp
+@@ -36,6 +36,13 @@ REXCVAR_DEFINE_INT32(nfsmw_nativo_texturas_mb_max, 512, "NFSMW",
+                      "Renderizador nativo: MB de la cache de texturas antes de soltar las que no se usan desde hace "
+                      "120 fotogramas (hasta quedar en el 75 %)")
+     .range(64, 2048);
++REXCVAR_DEFINE_BOOL(nfsmw_dk_cubo_cara0, false, "NFSMW",
++                    "deko3d: un cubo que un shader lee como textura 2D da su primera cara, como en la Xenos. false = "
++                    "una textura vacia, como antes (Dead Space 2: sospechosa de oscurecer la pelea final)");
++REXCVAR_DEFINE_BOOL(nfsmw_dk_profundidad_en_bytes, true, "NFSMW",
++                    "deko3d: una copia de profundidad leida como color 8_8_8_8 da los bytes de su palabra (estencil en "
++                    "X), como en la Xenos (Dead Space 2: la mascara de los necromorfos fantasma). false = la "
++                    "profundidad en todos los canales, como antes");
+ // The Vulkan path's texture checks, same names and defaults (nfsmw_nativo_dibujos.cpp is not in the deko3d build).
+ REXCVAR_DEFINE_INT32(nfsmw_nativo_huellas_muestreo, 8, "NFSMW",
+                      "Renderizador nativo: las texturas ESTABLES se recomprueban con la huella de una muestra (primer y "
+@@ -93,6 +100,35 @@ void LeerNivelMosaicoDeSiempre(const uint8_t* origen, uint32_t pitch_bloques, ui
+   }
+ }
+ 
++// The view format for a fetch constant's TextureSign (bits 2-9 of its first word, two per component), or None to keep
++// the image's. All four components signed: the Snorm form. Red, green and blue gamma (alpha gamma or unsigned): the
++// sRGB form (the Xbox 360's piecewise curve, approximated by sRGB). Anything else: None (read unsigned).
++DkImageFormat FormatoVistaSigno(DkImageFormat formato, uint32_t signos) {
++  if (signos == 0x55) {  // 1, 1, 1, 1
++    switch (formato) {
++      case DkImageFormat_R8_Unorm: return DkImageFormat_R8_Snorm;
++      case DkImageFormat_RG8_Unorm: return DkImageFormat_RG8_Snorm;
++      case DkImageFormat_RGBA8_Unorm: return DkImageFormat_RGBA8_Snorm;
++      case DkImageFormat_R16_Unorm: return DkImageFormat_R16_Snorm;
++      case DkImageFormat_RG16_Unorm: return DkImageFormat_RG16_Snorm;
++      case DkImageFormat_RGBA16_Unorm: return DkImageFormat_RGBA16_Snorm;
++      case DkImageFormat_R_BC4_Unorm: return DkImageFormat_R_BC4_Snorm;
++      case DkImageFormat_RG_BC5_Unorm: return DkImageFormat_RG_BC5_Snorm;
++      default: return DkImageFormat_None;
++    }
++  }
++  if ((signos & 0x3F) == 0x3F && ((signos >> 6) == 0 || (signos >> 6) == 3)) {
++    switch (formato) {
++      case DkImageFormat_RGBA8_Unorm: return DkImageFormat_RGBA8_Unorm_sRGB;
++      case DkImageFormat_RGBA_BC1: return DkImageFormat_RGBA_BC1_sRGB;
++      case DkImageFormat_RGBA_BC2: return DkImageFormat_RGBA_BC2_sRGB;
++      case DkImageFormat_RGBA_BC3: return DkImageFormat_RGBA_BC3_sRGB;
++      default: return DkImageFormat_None;
++    }
++  }
++  return DkImageFormat_None;
++}
++
+ }  // namespace
+ 
+ // Same host formats as the Vulkan backend (FormatoTexturaDe), as deko3d formats.
+@@ -105,6 +141,9 @@ bool RenderDk::FormatoDe(uint32_t formato, FormatoDk& f) {
+     case 10:  // k_8_8
+       f = {DkImageFormat_RG8_Unorm, 1, 2, 2, kSwizzleRGGG};
+       return true;
++    case 4:  // k_5_6_5 (red in the high bits, as the host's)
++      f = {DkImageFormat_RGB565_Unorm, 1, 2, 2, kSwizzleRGBA};
++      return true;
+     case 6:   // k_8_8_8_8
+     case 50:  // k_8_8_8_8_AS_16_16_16_16
+       f = {DkImageFormat_RGBA8_Unorm, 1, 4, 4, kSwizzleRGBA};
+@@ -198,12 +237,14 @@ void RenderDk::EscribirDescriptorImagen(uint32_t ranura, const DkImageView& vist
+   dkImageDescriptorInitialize(&d, &vista, false, false);
+   // In the pre-list: ordered before every draw of this submission, never under a draw that reads it (a freed slot is
+   // only reused after its fence).
+-  dkCmdBufPushData(nucleo_.ComandosPrevios(), nucleo_.DescriptoresImagen() + DkGpuAddr(ranura) * sizeof(d), &d,
++  dkCmdBufPushData(nucleo_.ComandosPrevios(false), nucleo_.DescriptoresImagen() + DkGpuAddr(ranura) * sizeof(d), &d,
+                    sizeof(d));
+ }
+ 
+-uint32_t RenderDk::VistaDe(const ImagenDk& imagen, uint32_t swizzle_guest, uint16_t swizzle_host) {
+-  const uint64_t clave = (imagen.serie << 24) ^ (uint64_t(swizzle_guest & 0xFFF) << 12) ^ swizzle_host;
++uint32_t RenderDk::VistaDe(const ImagenDk& imagen, uint32_t swizzle_guest, uint16_t swizzle_host,
++                           DkImageFormat formato_vista, bool estencil) {
++  const uint64_t clave = (imagen.serie << 24) ^ (uint64_t(swizzle_guest & 0xFFF) << 12) ^ swizzle_host ^
++                         (uint64_t(formato_vista) << 56) ^ (uint64_t(estencil) << 55);
+   if (const auto it = vistas_.find(clave); it != vistas_.end()) {
+     return it->second;
+   }
+@@ -215,8 +256,11 @@ uint32_t RenderDk::VistaDe(const ImagenDk& imagen, uint32_t swizzle_guest, uint1
+   DkImageView v;
+   dkImageViewDefaults(&v, &imagen.imagen);
+   Swizzle(swizzle_guest, swizzle_host, v.swizzle);
++  if (formato_vista != DkImageFormat_None) {
++    v.format = formato_vista;
++  }
+   if (imagen.profundidad) {
+-    v.dsSource = DkDsSource_Depth;
++    v.dsSource = estencil ? DkDsSource_Stencil : DkDsSource_Depth;
+   }
+   EscribirDescriptorImagen(ranura, v);
+   vistas_.emplace(clave, ranura);
+@@ -224,6 +268,126 @@ uint32_t RenderDk::VistaDe(const ImagenDk& imagen, uint32_t swizzle_guest, uint1
+   return ranura;
+ }
+ 
++const ImagenDk* RenderDk::ResueltaConSigno(const ImagenDk& resuelta, uint32_t signos) {
++  // Per host channel: the guest's X..W are R..A, or B, G, R, A with the red/blue swap of the resolve.
++  int32_t modos[4] = {};
++  bool alguno = false, firmado = false;
++  for (uint32_t i = 0; i < 4; ++i) {
++    const uint32_t modo = (signos >> (2 * i)) & 0x3;
++    if (modo != 1 && modo != 2) continue;
++    const uint32_t h = resuelta.intercambio_rb && (i == 0 || i == 2) ? 2 - i : i;
++    modos[h] = int32_t(modo);
++    alguno = true;
++    firmado |= modo == 1;
++  }
++  if (!alguno || (firmado && resuelta.formato != DkImageFormat_RGBA8_Unorm)) {
++    return nullptr;
++  }
++  if (convertidas_signo_.size() > 64) {  // resolves recreated at other sizes leave theirs behind
++    for (auto& [clave, c] : convertidas_signo_) {
++      DestruirImagen(c.imagen);
++    }
++    convertidas_signo_.clear();
++  }
++  ConvertidaSigno& c = convertidas_signo_[(resuelta.serie << 8) | (signos & 0xFF)];
++  if (!c.imagen.viva) {
++    if (!CrearImagen(c.imagen, DkImageType_2D, DkImageFormat_RGBA16_Float, resuelta.ancho, resuelta.alto, 1, 1,
++                     DkImageFlags_UsageRender, "resuelta con signo")) {
++      return nullptr;
++    }
++    REXLOG_INFO("[deko3d] resuelta {}x{} leida con signo {:02X}: copia convertida", resuelta.ancho, resuelta.alto,
++                signos);
++  }
++  if (c.version != resuelta.version) {
++    if (!Copiar3D(resuelta, 0, 0, resuelta.ancho, resuelta.alto, c.imagen, 0, 0, modos)) {
++      return nullptr;
++    }
++    OlvidarEstado();  // the copy bound its own target and shaders; the draw binds its pass again
++    c.version = resuelta.version;
++    ++c.imagen.version;
++  }
++  return &c.imagen;
++}
++
++const ImagenDk* RenderDk::ResueltaRecortada(const ImagenDk& resuelta, uint32_t ancho, uint32_t alto) {
++  if (recortadas_.size() > 64) {  // resolves recreated at other sizes leave theirs behind
++    for (auto& [clave, c] : recortadas_) {
++      DestruirImagen(c.imagen);
++    }
++    recortadas_.clear();
++  }
++  ConvertidaSigno& c = recortadas_[(resuelta.serie << 28) | (uint64_t(ancho) << 14) | alto];
++  if (!c.imagen.viva) {
++    // A depth one is copied on the 3D engine as depth (gl_FragDepth, Copiar3D): no 2D engine use.
++    const uint32_t flags =
++        resuelta.profundidad ? DkImageFlags_UsageRender : DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
++    if (!CrearImagen(c.imagen, DkImageType_2D, resuelta.formato, ancho, alto, 1, 1, flags, "resuelta recortada")) {
++      return nullptr;
++    }
++    REXLOG_INFO("[deko3d] resuelta {}x{} leida como {}x{}: copia de su esquina", resuelta.ancho, resuelta.alto, ancho,
++                alto);
++  }
++  c.imagen.intercambio_rb = resuelta.intercambio_rb;
++  if (c.version != resuelta.version) {
++    if (!Copiar3D(resuelta, 0, 0, ancho, alto, c.imagen, 0, 0)) {
++      return nullptr;
++    }
++    OlvidarEstado();  // the copy bound its own target and shaders; the draw binds its pass again
++    c.version = resuelta.version;
++    ++c.imagen.version;
++  }
++  return &c.imagen;
++}
++
++const ImagenDk* RenderDk::ResueltaApilada(uint32_t base, const ImagenDk& primera, uint32_t alto) {
++  const uint32_t ancho = primera.ancho, alto_corte = primera.alto, cortes = alto / alto_corte;
++  // A 32-bit depth resolve of ancho x alto_corte texels: the next one starts right after it (tiled or not, the
++  // macro tiles of 32 rows end with it when alto_corte is a multiple of 32).
++  const uint32_t bytes_corte = ancho * alto_corte * 4;
++  if (apiladas_.size() > 16) {
++    for (auto& [clave, a] : apiladas_) {
++      DestruirImagen(a.imagen);
++    }
++    apiladas_.clear();
++  }
++  ApiladaDk& a = apiladas_[(uint64_t(base) << 28) | (uint64_t(ancho) << 14) | alto];
++  if (!a.imagen.viva) {
++    if (!CrearImagen(a.imagen, DkImageType_2D, primera.formato, ancho, alto, 1, 1, DkImageFlags_UsageRender,
++                     "resueltas apiladas")) {
++      return nullptr;
++    }
++    // Slices not resolved yet read as the far plane, as a new resolved texture does.
++    a.imagen.borrado_z = 1.0f;
++    a.imagen.borrado_estencil = 0;
++    a.imagen.borrado_pendiente = true;
++    HacerBorradoPendiente(a.imagen);
++    std::fill(std::begin(a.series), std::end(a.series), 0);
++    REXLOG_INFO("[deko3d] resueltas de profundidad {}x{} en {:08X} leidas como {}x{}: {} apiladas", ancho, alto_corte,
++                base, ancho, alto, cortes);
++  }
++  bool copiada = false;
++  for (uint32_t k = 0; k < cortes; ++k) {
++    const ImagenDk* corte = k ? TexturaResuelta(base + k * bytes_corte, ancho, alto_corte) : &primera;
++    if (!corte || !corte->profundidad || corte->ancho != ancho || corte->alto != alto_corte) {
++      continue;
++    }
++    if (a.series[k] == corte->serie && a.versiones[k] == corte->version) {
++      continue;
++    }
++    if (!Copiar3D(*corte, 0, 0, ancho, alto_corte, a.imagen, 0, k * alto_corte)) {
++      return nullptr;
++    }
++    a.series[k] = corte->serie;
++    a.versiones[k] = corte->version;
++    copiada = true;
++  }
++  if (copiada) {
++    OlvidarEstado();  // the copies bound their own target and shaders; the draw binds its pass again
++    ++a.imagen.version;
++  }
++  return &a.imagen;
++}
++
+ uint32_t RenderDk::VaciaDe(uint16_t tipo_shader) const {
+   return TipoVolumen(tipo_shader) ? 1 : TipoCubo(tipo_shader) ? 2 : 0;
+ }
+@@ -254,7 +418,7 @@ bool RenderDk::CrearVacias() {
+   s.wrapMode[0] = s.wrapMode[1] = s.wrapMode[2] = DkWrapMode_ClampToEdge;
+   DkSamplerDescriptor d;
+   dkSamplerDescriptorInitialize(&d, &s);
+-  dkCmdBufPushData(nucleo_.ComandosPrevios(), nucleo_.DescriptoresSampler(), &d, sizeof(d));
++  dkCmdBufPushData(nucleo_.ComandosPrevios(false), nucleo_.DescriptoresSampler(), &d, sizeof(d));
+   siguiente_descriptor_ = kDescriptoresReservados;
+   return true;
+ }
+@@ -303,7 +467,7 @@ uint32_t RenderDk::SamplerDe(const uint32_t* f, bool puntual) {
+   DkSamplerDescriptor d;
+   dkSamplerDescriptorInitialize(&d, &s);
+   AsegurarTrabajo();
+-  dkCmdBufPushData(nucleo_.ComandosPrevios(), nucleo_.DescriptoresSampler() + DkGpuAddr(ranura) * sizeof(d), &d,
++  dkCmdBufPushData(nucleo_.ComandosPrevios(false), nucleo_.DescriptoresSampler() + DkGpuAddr(ranura) * sizeof(d), &d,
+                    sizeof(d));
+   samplers_.emplace(clave, ranura);
+   return ranura;
+@@ -394,34 +558,99 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+     return VaciaDe(tipo_shader);
+   }
+   const uint32_t dimension = (f[5] >> 9) & 0x3;
+-  const bool cubo = dimension == uint32_t(xenos::DataDimension::kCube);
++  const bool una_dim = dimension == uint32_t(xenos::DataDimension::k1D);
++  bool cubo = dimension == uint32_t(xenos::DataDimension::kCube);
+   const bool volumen = dimension == uint32_t(xenos::DataDimension::k3D);
+-  if (dimension != uint32_t(xenos::DataDimension::k2DOrStacked) && !cubo && !volumen) {
++  // A cube read by a 2D fetch: on the Xenos that reads the first face (it starts at the base address with a 2D
++  // texture's layout). Dead Space 2 does it; an empty texture made what it draws invisible. Base level only (the
++  // faces' mips are laid out differently), and its own cache key.
++  bool cara0 = false;
++  if (cubo && !TipoCubo(tipo_shader) && !TipoVolumen(tipo_shader)) {
++    cubo = false;
++    cara0 = true;
++    Avisar(39, "cubo leido como 2D: se usa su primera cara");
++  }
++  // The cube read as 2D gets the empty texture here unless nfsmw_dk_cubo_cara0 (this check gave it the empty one even
++  // when it was meant to read the face, with the "1D" warning beside the cube one). Off by default: Dead Space 2's
++  // additive glows read cubes that way, and their first face is the suspect for the dark final fight.
++  if (dimension != uint32_t(xenos::DataDimension::k2DOrStacked) && !una_dim && !cubo && !volumen &&
++      !(cara0 && REXCVAR_GET(nfsmw_dk_cubo_cara0))) {
+     Avisar(30, "texturas 1D todavia no soportadas: se usa una vacia");
+     return VaciaDe(tipo_shader);
+   }
+   if (TipoVolumen(tipo_shader) != volumen || TipoCubo(tipo_shader) != cubo) {
+     Avisar(29, "la dimension de la textura no es la que declara el shader: se usa una vacia");
++    // Which ones (the warning above is once): a few distinct ones with what the texture and the shader say.
++    static uint32_t detalles = 0;
++    if (detalles < 16) {
++      ++detalles;
++      REXLOG_WARN("[deko3d] causa 29: textura {:08X} dimension {} ({}x{}, formato {}), el shader declara tipo {}",
++                  (f[1] >> 12) << 12, dimension, (f[2] & 0x1FFF) + 1, ((f[2] >> 13) & 0x1FFF) + 1, f[1] & 0x3F,
++                  tipo_shader);
++    }
+     return VaciaDe(tipo_shader);
+   }
+-  if ((f[0] >> 2) & 0xFF) {
+-    Avisar(31, "texturas con signo o gamma: se leen sin signo");
+-  }
++  // TextureSign of each component (x, y, z, w at bits 2, 4, 6, 8): 0 unsigned, 1 signed, 2 unsigned biased (2x - 1),
++  // 3 gamma. All signed, or all gamma, is done with a view in the matching host format (FormatoVistaSigno); other mixes
++  // are read unsigned, as before.
++  const uint32_t signos = (f[0] >> 2) & 0xFF;
+   const uint32_t swizzle = (f[3] >> 1) & 0xFFF;
+   const uint32_t base = (f[1] >> 12) << 12;
+-  if (!cubo && !volumen) {
+-    if (const ImagenDk* resuelta = TexturaResuelta(base & 0x1FFFFFFF)) {
++  if (!cubo && !volumen && !una_dim) {
++    const uint32_t ancho_fetch = (f[2] & 0x1FFF) + 1, alto_fetch = ((f[2] >> 13) & 0x1FFF) + 1;
++    if (const ImagenDk* resuelta = TexturaResuelta(base & 0x1FFFFFFF, ancho_fetch, alto_fetch)) {
++      // Read taller than it is, at its own width: depth resolves stacked in memory (Dead Space 3's shadow cascades).
++      // Sampled alone, the first cascade was stretched over all of them: wrong sun shadows everywhere.
++      if (resuelta->profundidad && ancho_fetch == resuelta->ancho && alto_fetch > resuelta->alto &&
++          alto_fetch % resuelta->alto == 0 && alto_fetch / resuelta->alto <= 4) {
++        if (const ImagenDk* apilada = ResueltaApilada(base & 0x1FFFFFFF, *resuelta, alto_fetch)) {
++          resuelta = apilada;
++          valido_hasta = fotograma_ ? fotograma_ - 1 : 0;  // looked at again on every draw, as the corners below
++        }
++      }
++      // Read smaller than it is: its corner of the fetch's size (Dead Space 2's 320x180 blur levels live in
++      // 640-wide textures; sampled whole, the final image came out in stretched vertical strips). Depth too: Dead
++      // Space 3's half-size depth is resolved 640 wide and read as 576x360; sampled whole, its ambient occlusion and
++      // depth of field were squeezed to 0.9 of the screen (outlines of the characters beside them).
++      if (ancho_fetch <= resuelta->ancho && alto_fetch <= resuelta->alto &&
++          (ancho_fetch < resuelta->ancho || alto_fetch < resuelta->alto)) {
++        if (const ImagenDk* recortada = ResueltaRecortada(*resuelta, ancho_fetch, alto_fetch)) {
++          resuelta = recortada;
++          // Looked at again on every draw: a resolve later in the frame must reach the copy.
++          valido_hasta = fotograma_ ? fotograma_ - 1 : 0;
++        }
++      }
+       // Resolved textures report their size like any other (without it the shadow PCF taps collapse).
+       ancho_out = resuelta->ancho;
+       alto_out = resuelta->alto;
+       if (resuelta->profundidad) {
+-        // A depth copy (k_24_8): depth in R, which the fetch swizzle distributes; read unfiltered.
+         puntual = true;
++        // Fetched as 8_8_8_8 color: the bytes of the guest's depth word (RenderDk::BytesProfundidad), made at the
++        // resolves to this base from the next one on.
++        if ((f[1] & 0x3F) == 6 && REXCVAR_GET(nfsmw_dk_profundidad_en_bytes)) {
++          const uint32_t dir = base & 0x1FFFFFFF;
++          bases_bytes_profundidad_.insert(dir);
++          const auto it = bytes_profundidad_.find(dir);
++          if (it != bytes_profundidad_.end() && it->second.imagen.viva && it->second.version == resuelta->version &&
++              it->second.imagen.ancho == resuelta->ancho && it->second.imagen.alto == resuelta->alto) {
++            return VistaDe(it->second.imagen, swizzle, kSwizzleRGBA);
++          }
++        }
++        // A depth copy (k_24_8): depth in R, which the fetch swizzle distributes; read unfiltered.
+         return VistaDe(*resuelta, swizzle, kSwizzleRRRR);
+       }
+       // The emulation's copy swaps channels in memory (copy_dest_swap) and the fetch swizzle undoes it; here the copy
+       // is image to image, so the swap goes into the host channels.
+-      return VistaDe(*resuelta, swizzle, resuelta->intercambio_rb ? kSwizzleBGRA : kSwizzleRGBA);
++      const uint16_t host = resuelta->intercambio_rb ? kSwizzleBGRA : kSwizzleRGBA;
++      if (signos) {
++        // Signed or biased channels: a converted copy (Dead Space 2's normal buffer is written as n * 0.5 + 0.5 into an
++        // 8_8_8_8 target and read back biased, so its lights had every normal positive). All gamma: an sRGB view.
++        if (const ImagenDk* convertida = ResueltaConSigno(*resuelta, signos)) {
++          return VistaDe(*convertida, swizzle, host);
++        }
++        return VistaDe(*resuelta, swizzle, host, FormatoVistaSigno(resuelta->formato, signos));
++      }
++      return VistaDe(*resuelta, swizzle, host);
+     }
+   }
+   const uint32_t formato = f[1] & 0x3F;
+@@ -430,9 +659,17 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+     Avisar(400 + formato, "formato de textura todavia no soportado: se usa una vacia");
+     return VaciaDe(tipo_shader);
+   }
+-  // size_2d: 13 + 13 bits; size_3d: 11 + 11 + 10 bits (xenos.h).
+-  const uint32_t ancho = volumen ? (f[2] & 0x7FF) + 1 : (f[2] & 0x1FFF) + 1;
+-  const uint32_t alto = volumen ? ((f[2] >> 11) & 0x7FF) + 1 : ((f[2] >> 13) & 0x1FFF) + 1;
++  const DkImageFormat formato_vista = FormatoVistaSigno(tf.formato, signos);
++  if (signos && formato_vista == DkImageFormat_None) {
++    Avisar(31, "texturas con signo o gamma mezclados o sesgados: se leen sin signo");
++  }
++  // size_1d: 24 bits (clamped to 8192); size_2d: 13 + 13 bits; size_3d: 11 + 11 + 10 bits (xenos.h).
++  const uint32_t ancho = una_dim   ? std::min<uint32_t>((f[2] & 0xFFFFFF) + 1, 8192u)
++                         : volumen ? (f[2] & 0x7FF) + 1
++                                   : (f[2] & 0x1FFF) + 1;
++  const uint32_t alto = una_dim   ? 1u
++                        : volumen ? ((f[2] >> 11) & 0x7FF) + 1
++                                  : ((f[2] >> 13) & 0x1FFF) + 1;
+   const uint32_t fondo = volumen ? ((f[2] >> 22) & 0x3FF) + 1 : 0;
+   if (volumen && tf.bloque > 1) {
+     Avisar(38, "textura 3D comprimida: se usa una vacia");
+@@ -441,21 +678,22 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+   const uint32_t capas = cubo ? 6 : 1;
+   const uint32_t bloques_x = (ancho + tf.bloque - 1) / tf.bloque;
+   const uint32_t bloques_y = (alto + tf.bloque - 1) / tf.bloque;
+-  const uint32_t pitch_bloques = std::max<uint32_t>((((f[0] >> 22) & 0x1FF) << 5) / tf.bloque, 1);
++  const uint32_t pitch_bloques =
++      una_dim ? std::max<uint32_t>(bloques_x, 1) : std::max<uint32_t>((((f[0] >> 22) & 0x1FF) << 5) / tf.bloque, 1);
+   // Cubemap faces are consecutive: each takes its base level with rows and columns aligned to 32 blocks and the
+   // total to 4 KB (GetGuestTextureLayout).
+   const uint64_t zancada_cara =
+       (uint64_t((pitch_bloques + 31) & ~uint32_t(31)) * tf.bytes * ((bloques_y + 31) & ~uint32_t(31)) + 4095) &
+       ~uint64_t(4095);
+-  const uint32_t claves[5] = {f[0] & 0xFFC003FC, f[1], f[2], (f[4] >> 2) & 0xFF, f[5] >> 9};
++  const uint32_t claves[5] = {f[0] & 0xFFC003FC, f[1], f[2], (f[4] >> 2) & 0xFF, (f[5] >> 9) | (uint32_t(cara0) << 31)};
+   const uint64_t clave = XXH3_64bits(claves, sizeof(claves));
+ 
+   // Mip levels with the rules of GetSubresourcesFromFetchConstant: no mip address, no mips; the maximum clamped to the
+   // size; without the base or with a minimum above 0, the base is not read. 3D textures: base only.
+   static const bool mipmaps = REXCVAR_GET(nfsmw_nativo_mipmaps);
+-  const bool mosaico = (f[0] >> 31) & 0x1;
++  const bool mosaico = !una_dim && ((f[0] >> 31) & 0x1);
+   const uint64_t dir_base = uint64_t(base) & 0x1FFFFFFF;
+-  const uint64_t dir_mips = uint64_t((f[5] >> 12) & 0x1FFFF) << 12;
++  const uint64_t dir_mips = (cara0 || una_dim) ? 0 : uint64_t((f[5] >> 12) & 0x1FFFF) << 12;
+   const uint32_t nivel_empaquetado =
+       mipmaps && !volumen && ((f[5] >> 11) & 0x1) ? NivelEmpaquetado(ancho, alto) : UINT32_MAX;
+   uint32_t nivel_max = 0;
+@@ -573,6 +811,75 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+     }
+   }
+ 
++  // A volume whose slices were resolved (Copiar keeps slice z at base + z * width * height * 4): its 3D image is made
++  // from them, each changed slice copied into its layer once per frame, as the cubemaps of resolved faces above.
++  if (volumen) {
++    // What the 3D fetches look like, a few distinct ones: to see whether they are the volumes resolved by slices.
++    static std::vector<uint64_t> vistos;
++    const uint64_t firma = dir_base ^ (uint64_t(ancho) << 32) ^ (uint64_t(alto) << 44) ^ (uint64_t(fondo) << 54);
++    if (vistos.size() < 16 && std::find(vistos.begin(), vistos.end(), firma) == vistos.end()) {
++      vistos.push_back(firma);
++      uint32_t encontradas = 0;
++      for (uint32_t z = 0; z < fondo && z < 64; ++z) {
++        encontradas += TexturaResuelta(uint32_t((dir_base + uint64_t(z) * ancho * alto * 4) & 0x1FFFFFFF)) != nullptr;
++      }
++      REXLOG_INFO("[deko3d] volumen muestreado {:08X} {}x{}x{} formato {} {}, mips {:08X}; capas resueltas en "
++                  "base + z * {}: {} de {}",
++                  base, ancho, alto, fondo, formato, mosaico ? "en mosaico" : "lineal", uint32_t(dir_mips),
++                  ancho * alto * 4, encontradas, fondo);
++    }
++  }
++  if (volumen && fondo > 1 && fondo <= 64) {
++    std::vector<const ImagenDk*> capas(fondo);
++    bool resueltas = true;
++    for (uint32_t z = 0; z < fondo && resueltas; ++z) {
++      capas[z] = TexturaResuelta(uint32_t((dir_base + uint64_t(z) * ancho * alto * 4) & 0x1FFFFFFF));
++      resueltas = capas[z] && !capas[z]->profundidad && capas[z]->formato == DkImageFormat_RGBA8_Unorm &&
++                  capas[z]->ancho >= ancho && capas[z]->alto >= alto;
++    }
++    if (resueltas) {
++      VolumenResuelto& v = volumenes_resueltos_[clave];
++      if (!v.imagen.viva) {
++        if (!CrearImagen(v.imagen, DkImageType_3D, DkImageFormat_RGBA8_Unorm, ancho, alto, fondo, 1, 0,
++                         "volumen de capas resueltas")) {
++          volumenes_resueltos_.erase(clave);
++          Avisar(32, "no se pudo crear una textura");
++          return VaciaDe(tipo_shader);
++        }
++        v.versiones.assign(fondo, 0);
++        REXLOG_INFO("[deko3d] volumen {:08X} {}x{}x{} con sus capas resueltas", base, ancho, alto, fondo);
++      }
++      if (v.fotograma != fotograma_) {
++        v.fotograma = fotograma_;
++        bool alguna = false;
++        DkImageView destino;
++        dkImageViewDefaults(&destino, &v.imagen.imagen);
++        for (uint32_t z = 0; z < fondo; ++z) {
++          if (v.versiones[z] == capas[z]->version + 1) {
++            continue;  // stored as version + 1, so a new volume copies every slice
++          }
++          v.versiones[z] = capas[z]->version + 1;
++          if (!alguna) {
++            alguna = true;
++            MarcarGpu(kGpuCopias);
++            AntesDeTransferir();
++          }
++          DkImageView origen;
++          dkImageViewDefaults(&origen, &capas[z]->imagen);
++          const DkImageRect a = {0, 0, 0, ancho, alto, 1};
++          const DkImageRect b = {0, 0, z, ancho, alto, 1};
++          dkCmdBufCopyImage(nucleo_.comandos(), &origen, &a, &destino, &b, 0);
++        }
++        if (alguna && g_.pase_valido) {
++          MarcarGpu(categoria_pase_);
++        }
++      }
++      ancho_out = ancho;
++      alto_out = alto;
++      return VistaDe(v.imagen, swizzle, capas[0]->intercambio_rb ? kSwizzleBGRA : kSwizzleRGBA);
++    }
++  }
++
+   TexturaDk& textura = texturas_[clave];
+   if (!textura.imagen.viva) {
+     // BC: the size in whole blocks, as the Vulkan backend (the shaders' 1/size is the host size).
+@@ -598,7 +905,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+                   ((f[0] >> 22) & 0x1FF) << 5, swizzle, cubo ? " (cubo)" : volumen ? " (3D)" : "", niveles);
+     }
+   }
+-  const uint32_t ranura = VistaDe(textura.imagen, swizzle, tf.swizzle_host);
++  const uint32_t ranura = VistaDe(textura.imagen, swizzle, tf.swizzle_host, formato_vista);
+   // Until its next check nothing about it changes: the draws' per-fetch cache keeps the answer that long.
+   auto listo = [&]() {
+     valido_hasta = textura.siguiente > fotograma_ ? textura.siguiente - 1 : fotograma_;

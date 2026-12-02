@@ -42,18 +42,19 @@ index d604044..5de7007 100644
      mutexLock(m);
      ssize_t r = -1;
 diff --git a/src/kernel/xboxkrnl/xboxkrnl_io.cpp b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
-index d8fac47..bbc985e 100644
+index d8fac47..7f2a2c1 100644
 --- a/src/kernel/xboxkrnl/xboxkrnl_io.cpp
 +++ b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
-@@ -652,6 +652,13 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
+@@ -652,6 +652,14 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
                            byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
                            &bytes_read, apc_context.guest_address());
        const uint64_t io_fin_us = AhoraUs();
-+      if (!XSUCCEEDED(result)) {
++      if (!XSUCCEEDED(result) && result != X_STATUS_END_OF_FILE) {
 +        static std::atomic<uint32_t> read_err_logs{0};
 +        if (read_err_logs.fetch_add(1, std::memory_order_relaxed) < 32) {
-+          REXKRNL_WARN("[io] NtReadFile FAILED: '{}' off={} len={} read={} status={:#x}",
-+                       file->path(), desplazamiento, uint32_t(buffer_length), bytes_read, result);
++          REXKRNL_WARN("[io] NtReadFile FAILED: '{}' off={} len={} buf={:#x} read={} status={:#x}",
++                       file->path(), desplazamiento, uint32_t(buffer_length),
++                       buffer.guest_address(), bytes_read, result);
 +        }
 +      }
        AnotarLectura(io_fin_us - io_inicio_us, bytes_read, file->path(), desplazamiento);
