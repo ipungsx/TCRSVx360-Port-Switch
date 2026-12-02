@@ -492,8 +492,8 @@ Estadisticas Biblioteca::estadisticas() const {
 }
 
 Biblioteca& Global() {
-  static Biblioteca biblioteca;
-  return biblioteca;
+  static Biblioteca* biblioteca = new Biblioteca();
+  return *biblioteca;
 }
 
 }  // namespace r6v::shaders
