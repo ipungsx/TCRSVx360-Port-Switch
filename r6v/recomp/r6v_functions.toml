@@ -20,3 +20,14 @@ longjmp_address = 0x82F95200
 0x83310670 = { size = 0x10 }
 0x83310680 = { size = 0x10 }
 0x8334C4F0 = { size = 0x18 }
+
+# Multi-block/switch-table vtable methods, callback unpacker, and tail-call leaf target
+# missed by initial gap splitting (0x82D36BC8 crashed on Mission 1 gameplay entry).
+0x82376F10 = { size = 0x2C }
+0x82C38990 = { size = 0x60 }
+0x82CD3F80 = { size = 0x5C }
+0x82D16F00 = { size = 0x11C }
+0x82D36BC8 = { size = 0x48 }
+0x82EBEF58 = { size = 0x158 }
+0x82FB6230 = { size = 0x78 }
+

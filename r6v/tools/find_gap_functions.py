@@ -55,6 +55,65 @@ def plausible(w):
     return w != 0 and (w >> 26) not in (0, 1, 5, 6, 22, 56, 57, 60, 61)
 
 
+def cfg_func_end(s, limit):
+    """Follow internal branches (pc+4, bc, internal b, inline bctr jump tables) to find true function end."""
+    visited = set()
+    stack = [s]
+    max_pc = s
+    while stack:
+        pc = stack.pop()
+        if pc in visited or pc < s or pc >= limit:
+            continue
+        w = W(pc)
+        if not plausible(w):
+            return None
+        visited.add(pc)
+        if pc > max_pc:
+            max_pc = pc
+        op = w >> 26
+        if w == 0x4E800020:  # blr
+            continue
+        if w == 0x4E800420:  # bctr (check for inline jump table)
+            jt = pc + 4
+            while jt < limit:
+                tw = W(jt)
+                if s < tw < limit and (tw & 3) == 0:
+                    stack.append(tw)
+                    if jt > max_pc:
+                        max_pc = jt
+                    jt += 4
+                else:
+                    break
+            continue
+        if op == 18 and not (w & 1):  # b / ba (internal branch vs external tail call)
+            li = w & 0x03FFFFFC
+            if li & 0x02000000:
+                li -= 0x04000000
+            target = li if (w & 2) else (pc + li)
+            if s <= target < limit:
+                stack.append(target)
+            continue
+        if op == 16 and not (w & 1):  # bc
+            bd = w & 0xFFFC
+            if bd & 0x8000:
+                bd -= 0x10000
+            target = bd if (w & 2) else (pc + bd)
+            if s <= target < limit:
+                stack.append(target)
+            bo = (w >> 21) & 31
+            if (bo & 0x14) != 0x14:
+                stack.append(pc + 4)
+            continue
+        if op == 19:
+            xo = (w >> 1) & 1023
+            if xo in (16, 528) and not (w & 1):
+                bo = (w >> 21) & 31
+                if (bo & 0x14) == 0x14:
+                    continue
+        stack.append(pc + 4)
+    return max_pc + 4 if max_pc < limit else None
+
+
 new, skipped = [], collections.Counter()
 for i, a in enumerate(starts):
     n = sizes.get(reg[a])
@@ -69,9 +128,6 @@ for i, a in enumerate(starts):
     if handler_hi > handler_lo and any(handler_lo <= w < handler_hi for w in words):
         skipped["seh-table"] += 1
         continue
-    if sum(base <= w < end_text for w in words) >= 2:
-        skipped["switch-table"] += 1
-        continue
     o = end
     while o < nxt:
         while o < nxt and W(o) == 0:
@@ -79,13 +135,10 @@ for i, a in enumerate(starts):
         if o >= nxt:
             break
         s = o
-        while o < nxt and W(o) != 0 and not terminal(W(o)):
-            o += 4
-        if o < nxt and W(o) != 0:
-            o += 4
-        body = [W(x) for x in range(s, o, 4)]
-        if body and all(plausible(w) for w in body) and terminal(body[-1]):
-            new.append((s, o - s))
+        fend = cfg_func_end(s, nxt)
+        if fend and fend > s and terminal(W(fend - 4)):
+            new.append((s, fend - s))
+            o = fend
         else:
             skipped["not-code"] += 1
             while o < nxt and W(o) != 0:
