@@ -5,8 +5,8 @@
 The retail Xbox 360 PowerPC executable (`default.xex`) is statically recompiled to C++ using [ReXGlue](https://github.com/rexglue/rexglue-sdk) v0.10.0 and built for Nintendo Switch on [rexglue-sdk-nx](https://github.com/nx-mod/rexglue-sdk-nx) with a native **deko3d** GPU backend and an offline Xenos-to-SPIR-V / Tegra X1 DKSH shader pipeline.
 
 > [!IMPORTANT]
-> **You must provide your own legally obtained copy of the retail Xbox 360 disc.**
-> This repository contains **only** source code, build tooling, manifest overrides, and SDK/shader patches — no copyrighted game assets, no generated C++, and no prebuilt `.nro` or `.dslib` files are included.
+> **Bring your own game:** You must provide your own legally obtained copy of the retail Xbox 360 disc (`game/`).
+> No copyrighted game data (`default.xex`, maps, textures, audio) is included in this repository.
 
 ---
 
@@ -99,13 +99,15 @@ VULKAN_BIN=/path/to/vulkan/bin DKSH=1 shaders/build_library.sh r6v/out/shaders_r
 
 ## Nintendo Switch Installation
 
-Place the files you built alongside your extracted `game/` directory on the Switch SD card:
+1. Download `r6v.nro`, `r6v_shaders.dslib`, and `shadercache_dksh.bin` from the [Releases](https://github.com/ipungsx/TCRSVPortSWitch/releases) page (or build them yourself using the steps above).
+2. Extract your own retail Xbox 360 disc into a `game/` folder (using `python3 r6v/tools/stage_sd.py "Rainbow Six Vegas.iso" -o game` or any Xbox 360 ISO extractor).
+3. Copy everything to your Switch SD card:
 
 ```text
 sdmc:/switch/r6v-nx/
 ├── r6v.nro
 ├── r6v_shaders.dslib
-├── shadercache_dksh.bin   # optional precompiled DKSH cache (recommended)
+├── shadercache_dksh.bin   # precompiled Tegra X1 DKSH cache (recommended)
 └── game/
     ├── default.xex
     ├── KellerGame/
@@ -119,7 +121,7 @@ sdmc:/switch/r6v-nx/
 
 ## Legal & Licensing
 
-Unofficial fan port with no affiliation with Ubisoft or Red Storm Entertainment. You must supply your own legally obtained copy of the game. No copyrighted game assets or prebuilt game binaries are distributed in this repository.
+Unofficial fan port with no affiliation with Ubisoft or Red Storm Entertainment. You must supply your own legally obtained copy of the game (`game/`). No game assets (`default.xex`, maps, textures, audio) are distributed in this repository.
 
 - Project source code: **GPL-3.0** (see [LICENSE](LICENSE))
 - `rexglue-sdk-nx` patches: **BSD-3-Clause**
