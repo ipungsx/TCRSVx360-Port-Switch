@@ -71,10 +71,10 @@ index 4edde2b..4c082b0 100644
      bool ext_1_1_KHR_get_physical_device_properties2 = false;  // #60
      bool ext_EXT_debug_utils = false;                          // #129
 diff --git a/src/ui/vulkan/vulkan_instance.cpp b/src/ui/vulkan/vulkan_instance.cpp
-index 914b311..1179cc6 100644
+index 914b311..7ecf7c9 100644
 --- a/src/ui/vulkan/vulkan_instance.cpp
 +++ b/src/ui/vulkan/vulkan_instance.cpp
-@@ -25,6 +25,15 @@
+@@ -25,7 +25,20 @@
  #include "vulkan_moltenvk.h"
  #endif
  
@@ -87,10 +87,15 @@ index 914b311..1179cc6 100644
 +}
 +#endif
 +
++#if REX_PLATFORM_SWITCH
++REXCVAR_DEFINE_BOOL(vulkan_log_debug_messages, false, "UI/Vulkan", "Log Vulkan debug messages");
++#else
  REXCVAR_DEFINE_BOOL(vulkan_log_debug_messages, true, "UI/Vulkan", "Log Vulkan debug messages");
++#endif
  
  namespace rex {
-@@ -74,6 +83,9 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+ namespace ui {
+@@ -74,6 +87,9 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
      }
      return nullptr;
    }
@@ -100,7 +105,7 @@ index 914b311..1179cc6 100644
  #else
    loader_loaded = vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoader);
    if (!loader_loaded) {
-@@ -82,11 +94,16 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+@@ -82,11 +98,16 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
    }
  #endif
  
@@ -117,7 +122,7 @@ index 914b311..1179cc6 100644
    if (!functions_loaded) {
      REXLOG_ERROR("Failed to get Vulkan loader function pointers");
      return nullptr;
-@@ -164,6 +181,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+@@ -164,6 +185,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
      // #217.
      requested_extensions.emplace("VK_EXT_metal_surface",
                                   &vulkan_instance->extensions_.ext_EXT_metal_surface);
@@ -129,7 +134,7 @@ index 914b311..1179cc6 100644
  #endif
    }
  
-@@ -437,6 +459,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+@@ -437,6 +463,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
    if (vulkan_instance->extensions_.ext_EXT_metal_surface) {
  #include <rex/ui/vulkan/functions/instance_ext_metal_surface.inc>
    }
