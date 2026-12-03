@@ -1545,6 +1545,9 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
     uint32_t indiceCf = 0;
     // For reordenado (below): per control flow instruction, whether it falls through to the next one and where it jumps.
     bool hayBucles = false;
+    bool buclesEstructurados = true;
+    int32_t bucleAbierto = -1;
+    std::vector<std::pair<uint32_t, uint32_t>> bucles;
     std::vector<bool> caeAlSiguiente;
     std::vector<int32_t> destinoSalto;
 
@@ -1591,9 +1594,22 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
             }
 
             case ControlFlowOpcode::LoopStart:
-            case ControlFlowOpcode::LoopEnd:
-                soloHaciaDelante = false;
                 hayBucles = true;
+                if (bucleAbierto >= 0)
+                    buclesEstructurados = false;
+                else
+                    bucleAbierto = int32_t(indiceCf);
+                break;
+
+            case ControlFlowOpcode::LoopEnd:
+                hayBucles = true;
+                if (bucleAbierto < 0 || cfInstr.loopEnd.address != uint32_t(bucleAbierto + 1))
+                    buclesEstructurados = false;
+                else
+                {
+                    bucles.emplace_back(uint32_t(bucleAbierto), indiceCf);
+                    bucleAbierto = -1;
+                }
                 break;
             }
 
@@ -1615,13 +1631,35 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
         instrAddress += 12;
     }
 
+    if (bucleAbierto >= 0)
+        buclesEstructurados = false;
+    if (hayBucles && buclesEstructurados)
+    {
+        for (uint32_t i = 0; i < destinoSalto.size() && buclesEstructurados; ++i)
+        {
+            if (destinoSalto[i] < 0)
+                continue;
+            const uint32_t dst = uint32_t(destinoSalto[i]);
+            for (const auto& [ls, le] : bucles)
+            {
+                if ((i > ls && i < le) || (dst > ls && dst <= le))
+                {
+                    buclesEstructurados = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (hayBucles && !buclesEstructurados)
+        soloHaciaDelante = false;
+
     /*
      * saltosLineales: jumps the translator could not nest (an unconditional jump, the end of an `if` branch) are
-     * emitted as `while (true) switch (pc)`. When every jump goes forward, that loop is not needed: each control
-     * flow instruction becomes `if (pc <= N) { ... }` in order, and a jump only raises pc. pc never goes down,
-     * so a block runs exactly when no jump went past it, as in the switch. Without the loop's back edge,
-     * SPIRV-Cross does not copy every live value on every edge (Dead Space 2's light shaders came out at ~450 KB of
-     * GLSL that uam's register allocator could not finish) and the code is plain nested ifs.
+     * emitted as `while (true) switch (pc)`. When every jump goes forward (and any loops are structured
+     * LoopStart..LoopEnd regions with no crossing jumps), that outer loop is not needed: each control flow
+     * instruction becomes `if (pc <= N) { ... }` in order, with structured loops emitted as native `for` loops.
+     * Without the outer loop's back edge, SPIRV-Cross avoids copying every live register across 100+ cases,
+     * keeping GLSL compact (~20 KB instead of ~350 KB) so uam compiles in milliseconds instead of timing out.
      */
     const bool lineal = !simpleControlFlow && soloHaciaDelante && saltosLineales;
 
@@ -1699,6 +1737,7 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
     controlFlowCode = code;
     instrAddress = 0;
     uint32_t pc = 0;
+    bool enBucleLineal = false;
 
     while (instrAddress < instrSize)
     {
@@ -1722,11 +1761,14 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
             }
             else if (lineal)
             {
-                indentation = 3;
-                if (pc != 0)
-                    out += "\t\t}\n";
-                println("\t\tif (pc <= {})", pc);
-                out += "\t\t{\n";
+                if (!enBucleLineal)
+                {
+                    indentation = 3;
+                    if (pc != 0)
+                        out += "\t\t}\n";
+                    println("\t\tif (pc <= {})", pc);
+                    out += "\t\t{\n";
+                }
             }
             else if (!simpleControlFlow)
             {
@@ -1826,26 +1868,30 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
                 break;
 
             case ControlFlowOpcode::LoopStart:
-                if (simpleControlFlow)
+                if (simpleControlFlow || lineal)
                 {
                     indent();
                     println("for (aL = 0; aL < i{}.x; aL++)", uint32_t(cfInstr.loopStart.loopId));
                     indent();
                     out += "{\n";
                     ++indentation;
+                    if (lineal)
+                        enBucleLineal = true;
                 }
-                else 
+                else
                 {
                     out += "\t\t\taL = 0;\n";
                 }
                 break;
 
             case ControlFlowOpcode::LoopEnd:
-                if (simpleControlFlow)
+                if (simpleControlFlow || lineal)
                 {
                     --indentation;
                     indent();
                     out += "}\n";
+                    if (lineal)
+                        enBucleLineal = false;
                 }
                 else
                 {
