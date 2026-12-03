@@ -955,7 +955,7 @@ void ShaderRecompiler::recompile(const AluInstruction& instr)
 
         case AluScalarOpcode::Logc:
         case AluScalarOpcode::Log:
-            print("clamp(log2({}), FLT_MIN, FLT_MAX)", op(SCALAR_0));
+            print("clamp(log2(max({}, 1e-30)), FLT_MIN, FLT_MAX)", op(SCALAR_0));
             break;
 
         case AluScalarOpcode::Rcpc:
@@ -967,7 +967,7 @@ void ShaderRecompiler::recompile(const AluInstruction& instr)
         case AluScalarOpcode::Rsqc:
         case AluScalarOpcode::Rsqf:
         case AluScalarOpcode::Rsq:
-            print("clamp(rsqrt({}), FLT_MIN, FLT_MAX)", op(SCALAR_0));
+            print("clamp(rsqrt(max({}, 1e-30)), FLT_MIN, FLT_MAX)", op(SCALAR_0));
             break;
 
         case AluScalarOpcode::Subs:
@@ -1999,6 +1999,16 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
             {
                 if (isPixelShader)
                 {
+                    auto psOut = reinterpret_cast<const PixelShader*>(shader)->outputs;
+                    if (psOut & PIXEL_SHADER_OUTPUT_COLOR0)
+                        out += "\toC0 = select(isnan(oC0), float4(0.0, 0.0, 0.0, 0.0), clamp(oC0, -65000.0, 65000.0));\n";
+                    if (psOut & PIXEL_SHADER_OUTPUT_COLOR1)
+                        out += "\toC1 = select(isnan(oC1), float4(0.0, 0.0, 0.0, 0.0), clamp(oC1, -65000.0, 65000.0));\n";
+                    if (psOut & PIXEL_SHADER_OUTPUT_COLOR2)
+                        out += "\toC2 = select(isnan(oC2), float4(0.0, 0.0, 0.0, 0.0), clamp(oC2, -65000.0, 65000.0));\n";
+                    if (psOut & PIXEL_SHADER_OUTPUT_COLOR3)
+                        out += "\toC3 = select(isnan(oC3), float4(0.0, 0.0, 0.0, 0.0), clamp(oC3, -65000.0, 65000.0));\n";
+
                     specConstantsMask |= SPEC_CONSTANT_ALPHA_TEST;
 
                     indent();

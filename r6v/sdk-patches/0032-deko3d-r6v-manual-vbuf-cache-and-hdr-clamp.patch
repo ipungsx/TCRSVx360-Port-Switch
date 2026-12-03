@@ -1,0 +1,175 @@
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index 8fb7347..4ffe223 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -229,7 +229,7 @@ class RenderDk final : public DestinosNativos {
+   // (BytesProfundidad).
+   bool Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32_t ancho, uint32_t alto, ImagenDk& destino,
+                 uint32_t dx, uint32_t dy, const int32_t* modos_signo = nullptr, bool bytes_profundidad = false,
+-                float escala_rgb = 1.0f, float escala_a = 1.0f);
++                float escala_rgb = 1.0f, float escala_a = 1.0f, bool acotar_2_10_10_10 = false);
+   bool rop_sin_barrera_ = true;
+   bool copia3d_pendiente_ = false;
+   uint64_t copias_3d_ = 0, barreras_fragmentos_ = 0;
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index 0bfee4d..c8103e9 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -277,10 +277,14 @@ layout(binding = 0) uniform sampler2D origen;
+ layout(std140, binding = 0) uniform Copia {
+   ivec4 desplazamiento;
+   vec4 escala;
++  vec4 minimo;
++  vec4 maximo;
+ } copia;
+ layout(location = 0) out vec4 color;
+ void main() {
+-  color = texelFetch(origen, ivec2(gl_FragCoord.xy) + copia.desplazamiento.xy, 0) * copia.escala;
++  vec4 c = texelFetch(origen, ivec2(gl_FragCoord.xy) + copia.desplazamiento.xy, 0) * copia.escala;
++  c = mix(c, vec4(0.0), bvec4(isnan(c) | isinf(c)));
++  color = clamp(c, copia.minimo, copia.maximo);
+ }
+ )";
+ // The same copy with each channel's TextureSign applied: 1 reads the 8-bit value as signed, 2 as biased (2x - 1).
+@@ -623,7 +627,7 @@ void RenderDk::AntesDe3D() {
+ 
+ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32_t ancho, uint32_t alto,
+                         ImagenDk& destino, uint32_t dx, uint32_t dy, const int32_t* modos_signo,
+-                        bool bytes_profundidad, float escala_rgb, float escala_a) {
++                        bool bytes_profundidad, float escala_rgb, float escala_a, bool acotar_2_10_10_10) {
+   const bool z = destino.profundidad;
+   if (!vs_salida_valido_ || !(z ? fs_copia_profundidad_valido_ : fs_copia_color_valido_) ||
+       (modos_signo && (z || !fs_copia_signo_valido_)) ||
+@@ -642,7 +646,14 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+     std::memcpy(ubo.cpu + sizeof(desplazamiento), modos_signo, 4 * sizeof(int32_t));
+   } else if (!z && !bytes_profundidad) {
+     const float escala[4] = {escala_rgb, escala_rgb, escala_rgb, escala_a};
+-    std::memcpy(ubo.cpu + sizeof(desplazamiento), escala, sizeof(escala));
++    const float max_rgb = acotar_2_10_10_10 ? (31.875f * escala_rgb) : 65000.0f;
++    const float min_val = acotar_2_10_10_10 ? 0.0f : -65000.0f;
++    const float max_a = acotar_2_10_10_10 ? 1.0f : 65000.0f;
++    const float minimo[4] = {min_val, min_val, min_val, min_val};
++    const float maximo[4] = {max_rgb, max_rgb, max_rgb, max_a};
++    std::memcpy(ubo.cpu + 16, escala, sizeof(escala));
++    std::memcpy(ubo.cpu + 32, minimo, sizeof(minimo));
++    std::memcpy(ubo.cpu + 48, maximo, sizeof(maximo));
+   }
+   const uint32_t ranura = VistaDe(origen, 0x688, z || bytes_profundidad ? 0 /* RRRR */ : 0x688);
+   const uint32_t ranura_estencil = bytes_profundidad ? VistaDe(origen, 0x688, 0, DkImageFormat_None, true) : 0;
+@@ -1311,7 +1322,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         // read-back is a copy engine transfer: both go there, one after the other, with no barrier between).
+         if (encoger || se_lee ||
+             !Copiar3D(*destino_render, uint32_t(x0), uint32_t(y0), ancho, alto, resuelta->imagen, dx, dy, nullptr,
+-                      false, escala_rgb, escala_a)) {
++                      false, escala_rgb, escala_a, formato_color == 3 || formato_color == 12)) {
+           MarcarGpu(kGpuCopias);
+           AntesDeTransferir();
+           if (encoger) {
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index cfea9d2..c03ead0 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -1472,13 +1472,45 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   // --- Upload space for everything this draw needs from here on, all in one slot
+   const uint32_t bytes_indices =
+       con_indices && !indices_almacen.gpu ? (indices_de_16 ? n_indices * 2 : n_indices * 4) : 0;
++  struct ManualOrigen {
++    const uint8_t* datos = nullptr;
++    uint32_t bytes = 0;
++    xenos::Endian orden = xenos::Endian::kNone;
++    deko::AlmacenGeometria::Resultado almacen{};
++    DkGpuAddr dedupe_gpu = 0;
++  };
++  std::array<ManualOrigen, 4> manuales_origen{};
+   uint32_t bytes_manuales = 0;
+   if (!entrada->manuales.empty()) {
+-    for (uint32_t ranura : entrada->ranuras_manuales) {
++    for (size_t b = 0; b < entrada->ranuras_manuales.size(); ++b) {
++      const uint32_t ranura = entrada->ranuras_manuales[b];
++      const uint32_t d0 = r[kRegFetch + ranura * 2];
+       const uint32_t d1 = r[kRegFetch + ranura * 2 + 1];
+-      const uint32_t b = ((d1 >> 2) & 0xFFFFFF) * 4;
+-      if (b <= (8u << 20)) {
+-        bytes_manuales += b + 16;
++      const uint64_t direccion = uint64_t(d0 & 0x1FFFFFFC);
++      const uint32_t bytes = ((d1 >> 2) & 0xFFFFFF) * 4;
++      if ((d0 & 0x3) != uint32_t(xenos::FetchConstantType::kVertex) || !bytes || bytes > (8u << 20) ||
++          direccion + bytes > kMemoriaFisica) {
++        return Rechazar(27, "bufer de vertices leido por el shader invalido o demasiado grande");
++      }
++      const uint8_t* datos = memoria_->TranslatePhysical(uint32_t(direccion));
++      const auto orden = static_cast<xenos::Endian>(d1 & 0x3);
++      ManualOrigen& mo = manuales_origen[b];
++      mo.datos = datos;
++      mo.bytes = bytes;
++      mo.orden = orden;
++      if (geometria_.activo()) {
++        mo.almacen = geometria_.Buscar(datos, bytes, uint64_t(orden), bytes,
++                                       [&](uint8_t* destino, uint32_t&, uint32_t&) {
++                                         CopiarVertices(TrabajoCopia{datos, destino, bytes / 4, orden});
++                                       });
++      }
++      if (!mo.almacen.gpu) {
++        uint64_t ya = 0;
++        if (dedupe_.Buscar(uint64_t(reinterpret_cast<uintptr_t>(datos)), bytes, uint32_t(orden), ya)) {
++          mo.dedupe_gpu = DkGpuAddr(ya);
++        } else {
++          bytes_manuales += bytes + 16;
++        }
+       }
+     }
+     bytes_manuales += 256 + DK_UNIFORM_BUF_ALIGNMENT;
+@@ -1493,6 +1525,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   }
+   if (nucleo_.SubidaLibre() < necesarios) {
+     CambiarDeRanura();
++    for (auto& mo : manuales_origen) {
++      mo.dedupe_gpu = 0;  // dedupe_ was cleared by CambiarDeRanura()
++    }
+   }
+ 
+   // --- Render targets
+@@ -1874,21 +1909,29 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   // words in host order, as the vertex buffers), and the descriptors in uniform buffer 3 of the vertex stage.
+   if (!entrada->manuales.empty()) {
+     for (size_t b = 0; b < entrada->ranuras_manuales.size(); ++b) {
+-      const uint32_t d0 = r[kRegFetch + entrada->ranuras_manuales[b] * 2];
+-      const uint32_t d1 = r[kRegFetch + entrada->ranuras_manuales[b] * 2 + 1];
+-      const uint64_t direccion = uint64_t(d0 & 0x1FFFFFFC);
+-      const uint32_t bytes = ((d1 >> 2) & 0xFFFFFF) * 4;
+-      if ((d0 & 0x3) != uint32_t(xenos::FetchConstantType::kVertex) || !bytes || bytes > (8u << 20) ||
+-          direccion + bytes > kMemoriaFisica) {
+-        return Rechazar(27, "bufer de vertices leido por el shader invalido o demasiado grande");
+-      }
+-      const deko::Subida s = nucleo_.Reservar(bytes, 16);
+-      if (!s) {
+-        return Rechazar(13, "sin sitio en el anillo de subida");
++      const ManualOrigen& mo = manuales_origen[b];
++      DkGpuAddr gpu_addr = 0;
++      if (mo.almacen.gpu) {
++        geometria_.Usar(mo.almacen.entrada, trabajo_);
++        gpu_addr = mo.almacen.gpu;
++      } else if (mo.dedupe_gpu) {
++        gpu_addr = mo.dedupe_gpu;
++      } else {
++        const uint64_t direccion = uint64_t(reinterpret_cast<uintptr_t>(mo.datos));
++        uint64_t ya = 0;
++        if (dedupe_.Buscar(direccion, mo.bytes, uint32_t(mo.orden), ya)) {
++          gpu_addr = DkGpuAddr(ya);
++        } else {
++          const deko::Subida s = nucleo_.Reservar(mo.bytes, 16);
++          if (!s) {
++            return Rechazar(13, "sin sitio en el anillo de subida");
++          }
++          CopiarVertices(TrabajoCopia{mo.datos, s.cpu, mo.bytes / 4, mo.orden});
++          dedupe_.Anotar(direccion, mo.bytes, uint32_t(mo.orden), uint64_t(s.gpu));
++          gpu_addr = s.gpu;
++        }
+       }
+-      CopiarVertices(TrabajoCopia{memoria_->TranslatePhysical(uint32_t(direccion)), s.cpu, bytes / 4,
+-                                  static_cast<xenos::Endian>(d1 & 0x3)});
+-      dkCmdBufBindStorageBuffer(cmd, DkStage_Vertex, uint32_t(b), s.gpu, bytes);
++      dkCmdBufBindStorageBuffer(cmd, DkStage_Vertex, uint32_t(b), gpu_addr, mo.bytes);
+     }
+     const deko::Subida descriptores = nucleo_.Reservar(256, DK_UNIFORM_BUF_ALIGNMENT);
+     if (!descriptores) {
