@@ -290,7 +290,9 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
 #if R6V_DEKO3D
     REXCVAR_SET(nfsmw_sombras_sin_vegetacion, false);
     REXCVAR_SET(nfsmw_nativo_ps_solo_alfa, false);
-    REXCVAR_SET(nfsmw_dk_sombras_sesgo_pitch, 960);
+    // R6V uses a 1280x720 reversed-Z depth-only prepass (z_func = GreaterEqual). Any synthetic
+    // positive slope bias on depth-only passes makes all subsequent opaque lit draws fail Z-test.
+    REXCVAR_SET(nfsmw_dk_sombras_sesgo_pitch, 16384);
     // Telemetry (automatic captures, frame dumps, per-draw traces of light frames, CPU stack sampling) only with
     // telemetria.flag next to the NRO: it costs frames (the stack sampler stops every thread each millisecond).
     {

@@ -1786,10 +1786,11 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
                     // The condition belongs to the whole EXEC block, including its
                     // return. Per-instruction ALU predication does not replace it.
                     const auto booleano = boolConstants.find(cfInstr.condExec.boolAddress);
-                    if (booleano == boolConstants.end())
-                        throw std::runtime_error("EXEC condicional sin constante booleana declarada");
                     indent();
-                    println("if ((g_Booleans & {}) {}= 0)", booleano->second, cfInstr.condExec.condition ? "!" : "=");
+                    if (booleano != boolConstants.end())
+                        println("if ((g_Booleans & {}) {}= 0)", booleano->second, cfInstr.condExec.condition ? "!" : "=");
+                    else
+                        println("if ((g_Booleans & b{}) {}= 0)", uint32_t(cfInstr.condExec.boolAddress), cfInstr.condExec.condition ? "!" : "=");
                     indent();
                     out += "{\n";
                     ++indentation;
@@ -1879,7 +1880,7 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
                         if (findResult != boolConstants.end())
                             println("if ((g_Booleans & {}) {}= 0)", findResult->second, cfInstr.condJmp.condition ^ simpleControlFlow ? "!" : "=");
                         else
-                            println("if (b{} {}= 0)", uint32_t(cfInstr.condJmp.boolAddress), cfInstr.condJmp.condition ^ simpleControlFlow ? "!" : "=");
+                            println("if ((g_Booleans & b{}) {}= 0)", uint32_t(cfInstr.condJmp.boolAddress), cfInstr.condJmp.condition ^ simpleControlFlow ? "!" : "=");
                     }
 
                     if (simpleControlFlow)

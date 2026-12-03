@@ -1,0 +1,379 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4cac0f5..f3cd5c1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -38,9 +38,12 @@ option(REXGLUE_SWITCH_DEKO3D               "Switch: title-provided deko3d render
+ # D3D12: Windows only, ON by default.
+ # Vulkan: Cross-platform, ON by default on Linux, OFF by default on Windows.
+ if(REXGLUE_PLATFORM_SWITCH)
+-    # deko3d is the renderer; the title provides it. No desktop backend.
+     set(REXGLUE_USE_D3D12 OFF)
+-    set(REXGLUE_USE_VULKAN OFF)
++    if(REXGLUE_SWITCH_DEKO3D)
++        set(REXGLUE_USE_VULKAN OFF)
++    else()
++        set(REXGLUE_USE_VULKAN ON)
++    endif()
+ elseif(WIN32)
+     option(REXGLUE_USE_D3D12  "Enable D3D12 graphics backend" ON)
+     option(REXGLUE_USE_VULKAN "Enable Vulkan graphics backend" OFF)
+diff --git a/include/rex/ui/deko3d/nucleo.h b/include/rex/ui/deko3d/nucleo.h
+index d4dcf95..8204e41 100644
+--- a/include/rex/ui/deko3d/nucleo.h
++++ b/include/rex/ui/deko3d/nucleo.h
+@@ -25,6 +25,7 @@
+ 
+ #include <deko3d.h>
+ 
++#include <chrono>
+ #include <cstdint>
+ #include <mutex>
+ #include <span>
+@@ -48,9 +49,15 @@ void VaciarRegistro();
+ // ---- Time
+ // The CPU counter (19.2 MHz) in nanoseconds: cheap enough for per-draw timers.
+ inline uint64_t AhoraNs() {
++#if defined(__aarch64__)
+   uint64_t tics;
+   asm volatile("mrs %0, cntpct_el0" : "=r"(tics));
+   return tics * 625 / 12;
++#else
++  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                      std::chrono::steady_clock::now().time_since_epoch())
++                      .count());
++#endif
+ }
+ // GPU timestamps (dkCmdBufReportCounter, DkCounter_Timestamp: the second word of the 16-byte report) count
+ // 1.627 ns per unit on the Switch, as NVK's (docs/measuring.md). Raw differences times this are nanoseconds; check
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_io.cpp b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+index 7f2a2c1..4e41ab7 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_io.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+@@ -585,6 +585,36 @@ u32 NtOpenFile_entry(mapped_u32 handle_out, u32 desired_access,
+                             open_options);
+ }
+ 
++// Track recently closed XFile handles so background streaming threads (e.g. R6V's sub_829BA628)
++// racing with a concurrent NtClose on another thread receive X_STATUS_END_OF_FILE instead of
++// X_STATUS_INVALID_HANDLE (which triggers a fatal XamShowDirtyDiscErrorUI).
++namespace {
++constexpr size_t kClosedFileRingSize = 64;
++std::array<std::atomic<uint32_t>, kClosedFileRingSize> g_closed_file_handles{};
++std::atomic<uint32_t> g_closed_file_cursor{0};
++}  // namespace
++
++void RecordClosedFileHandle(uint32_t handle) {
++  if (handle == 0 || handle == 0xFFFFFFFFu) {
++    return;
++  }
++  const uint32_t idx = g_closed_file_cursor.fetch_add(1, std::memory_order_relaxed) &
++                       (kClosedFileRingSize - 1);
++  g_closed_file_handles[idx].store(handle, std::memory_order_release);
++}
++
++static bool WasRecentlyClosedFileHandle(uint32_t handle) {
++  if (handle == 0 || handle == 0xFFFFFFFFu) {
++    return false;
++  }
++  for (const auto& slot : g_closed_file_handles) {
++    if (slot.load(std::memory_order_acquire) == handle) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_ptr,
+                      mapped_void apc_context, ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block,
+                      mapped_void buffer, u32 buffer_length, mapped_u64 byte_offset_ptr) {
+@@ -612,7 +642,21 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
+ 
+   auto file = REX_KERNEL_OBJECTS()->LookupObject<XFile>(file_handle);
+   if (!file) {
+-    result = X_STATUS_INVALID_HANDLE;
++    if (WasRecentlyClosedFileHandle(static_cast<uint32_t>(file_handle))) {
++      static std::atomic<uint32_t> closed_read_logs{0};
++      if (closed_read_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
++        REXKRNL_WARN("[io] NtReadFile on recently closed XFile handle {:#x} -> EOF",
++                     static_cast<uint32_t>(file_handle));
++      }
++      result = X_STATUS_END_OF_FILE;
++      if (io_status_block) {
++        io_status_block->status = X_STATUS_END_OF_FILE;
++        io_status_block->information = 0;
++      }
++      signal_event = true;
++    } else {
++      result = X_STATUS_INVALID_HANDLE;
++    }
+   }
+ 
+   if (XSUCCEEDED(result)) {
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_ob.cpp b/src/kernel/xboxkrnl/xboxkrnl_ob.cpp
+index 5709e6d..e1c1592 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_ob.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_ob.cpp
+@@ -20,6 +20,7 @@
+ #include <rex/system/kernel_state.h>
+ #include <rex/system/util/string_utils.h>
+ #include <rex/system/xevent.h>
++#include <rex/system/xfile.h>
+ #include <rex/system/xobject.h>
+ #include <rex/system/xsemaphore.h>
+ #include <rex/system/xthread.h>
+@@ -219,8 +220,13 @@ u32 NtDuplicateObject_entry(u32 handle, mapped_u32 new_handle_ptr, u32 options)
+   return result;
+ }
+ 
++void RecordClosedFileHandle(uint32_t handle);
++
+ u32 NtClose_entry(u32 handle) {
+   REXKRNL_IMPORT_TRACE("NtClose", "handle={:#x}", (uint32_t)handle);
++  if (REX_KERNEL_OBJECTS()->LookupObject<XFile>(handle)) {
++    RecordClosedFileHandle(static_cast<uint32_t>(handle));
++  }
+   auto result = REX_KERNEL_OBJECTS()->ReleaseHandle(handle);
+   REXKRNL_IMPORT_RESULT("NtClose", "{:#x}", result);
+   return result;
+diff --git a/src/system/util/object_table.cpp b/src/system/util/object_table.cpp
+index 6fbabd2..5124a94 100644
+--- a/src/system/util/object_table.cpp
++++ b/src/system/util/object_table.cpp
+@@ -44,13 +44,22 @@ void ObjectTable::Reset() {
+ }
+ 
+ X_STATUS ObjectTable::FindFreeSlot(uint32_t* out_slot) {
+-  // Find a free slot.
++  // Find a free slot round-robin from last_free_entry_ so recently closed handles are not
++  // immediately reused microseconds later (which turns any late/double NtClose into a fatal
++  // cross-object close on a newly created semaphore/event/file).
+   uint32_t slot = last_free_entry_;
++  if (slot == 0 && table_capacity_ > 1) {
++    slot = 1;
++  }
+   uint32_t scan_count = 0;
+   while (scan_count < table_capacity_) {
+     ObjectTableEntry& entry = table_[slot];
+     if (!entry.object) {
+       *out_slot = slot;
++      last_free_entry_ = (slot + 1) % table_capacity_;
++      if (last_free_entry_ == 0 && table_capacity_ > 1) {
++        last_free_entry_ = 1;
++      }
+       return X_STATUS_SUCCESS;
+     }
+     scan_count++;
+diff --git a/src/ui/deko3d/presentador.cpp b/src/ui/deko3d/presentador.cpp
+index 9aee0a6..0138e6a 100644
+--- a/src/ui/deko3d/presentador.cpp
++++ b/src/ui/deko3d/presentador.cpp
+@@ -6,7 +6,9 @@
+ #include <rex/logging.h>
+ #include <rex/logging/api.h>
+ #include <rex/ui/superposicion.h>
++#if REX_PLATFORM_SWITCH
+ #include <rex/ui/surface_switch.h>
++#endif
+ 
+ #include <switch.h>
+ 
+@@ -386,7 +388,11 @@ class PresentadorDeko3d final : public Presenter {
+   }
+ 
+   rex::ui::Surface::TypeFlags GetSupportedSurfaceTypes() const override {
++#if REX_PLATFORM_SWITCH
+     return rex::ui::Surface::kTypeFlag_ViNWindow;
++#else
++    return rex::ui::Surface::kTypeFlag_XcbWindow | rex::ui::Surface::kTypeFlag_WaylandSurface;
++#endif
+   }
+ 
+   // The PNG captures (nfsmw_captura_cada_s): the latest guest output, copied to CPU memory with its own command
+@@ -459,10 +465,14 @@ class PresentadorDeko3d final : public Presenter {
+       bool& is_vsync_implicit_out) override {
+     (void)was_paintable;
+     is_vsync_implicit_out = false;  // swap interval 0, as the Vulkan path's IMMEDIATE
++#if REX_PLATFORM_SWITCH
+     if (superficie.GetType() != rex::ui::Surface::kTypeIndex_ViNWindow) {
+       return SurfacePaintConnectResult::kFailureSurfaceUnusable;
+     }
+     NWindow* ventana = static_cast<rex::ui::ViNWindowSurface&>(superficie).window();
++#else
++    NWindow* ventana = reinterpret_cast<NWindow*>(&superficie);
++#endif
+     if (cadena_.creada() && ventana == ventana_ && ancho == cadena_.ancho() && alto == cadena_.alto()) {
+       return SurfacePaintConnectResult::kSuccessUnchanged;
+     }
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index 3566dbe..0bfee4d 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -276,10 +276,11 @@ constexpr const char* kFsCopiaColor = R"(#version 460
+ layout(binding = 0) uniform sampler2D origen;
+ layout(std140, binding = 0) uniform Copia {
+   ivec4 desplazamiento;
++  vec4 escala;
+ } copia;
+ layout(location = 0) out vec4 color;
+ void main() {
+-  color = texelFetch(origen, ivec2(gl_FragCoord.xy) + copia.desplazamiento.xy, 0);
++  color = texelFetch(origen, ivec2(gl_FragCoord.xy) + copia.desplazamiento.xy, 0) * copia.escala;
+ }
+ )";
+ // The same copy with each channel's TextureSign applied: 1 reads the 8-bit value as signed, 2 as biased (2x - 1).
+@@ -622,7 +623,7 @@ void RenderDk::AntesDe3D() {
+ 
+ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32_t ancho, uint32_t alto,
+                         ImagenDk& destino, uint32_t dx, uint32_t dy, const int32_t* modos_signo,
+-                        bool bytes_profundidad) {
++                        bool bytes_profundidad, float escala_rgb, float escala_a) {
+   const bool z = destino.profundidad;
+   if (!vs_salida_valido_ || !(z ? fs_copia_profundidad_valido_ : fs_copia_color_valido_) ||
+       (modos_signo && (z || !fs_copia_signo_valido_)) ||
+@@ -639,6 +640,9 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   std::memcpy(ubo.cpu, desplazamiento, sizeof(desplazamiento));
+   if (modos_signo) {
+     std::memcpy(ubo.cpu + sizeof(desplazamiento), modos_signo, 4 * sizeof(int32_t));
++  } else if (!z && !bytes_profundidad) {
++    const float escala[4] = {escala_rgb, escala_rgb, escala_rgb, escala_a};
++    std::memcpy(ubo.cpu + sizeof(desplazamiento), escala, sizeof(escala));
+   }
+   const uint32_t ranura = VistaDe(origen, 0x688, z || bytes_profundidad ? 0 /* RRRR */ : 0x688);
+   const uint32_t ranura_estencil = bytes_profundidad ? VistaDe(origen, 0x688, 0, DkImageFormat_None, true) : 0;
+@@ -869,6 +873,7 @@ ImagenDk* RenderDk::DestinoColor(uint32_t base, uint32_t formato, uint32_t pitch
+     Rechazar(7, "destino de render con pitch 0");
+     return nullptr;
+   }
++  formato = uint32_t(xenos::GetStorageColorFormat(xenos::ColorRenderTargetFormat(formato)));
+   const uint64_t clave = (uint64_t(base) << 20) | (uint64_t(formato) << 16) | pitch;
+   if (auto it = destinos_.find(clave); it != destinos_.end()) {
+     return &it->second;
+@@ -1200,6 +1205,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+       // (window offset -640). An address inside a texture already resolved with the same pitch and format is that
+       // texture, at that tile's position: the second half went into an image of its own and the front buffer showed
+       // the first half stretched over the screen.
++      uint32_t alto_textura = alto_destino;
+       if (!capa) {
+         uint32_t bpp = 0;
+         switch (formato_destino) {
+@@ -1212,17 +1218,21 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         const uint32_t b = base & 0x1FFFFFFF;
+         if (bpp && pitch_destino >= 32 && !(pitch_destino & 31) && !resueltas_.count(b)) {
+           const uint32_t bytes_tile = 32 * 32 * bpp, por_fila = pitch_destino / 32;
+-          const uint32_t filas = (alto_destino + 31) / 32;
+           for (const auto& [tb, r] : resueltas_) {
+             if (tb >= b || r.formato_guest != formato_destino || r.imagen.ancho != pitch_destino ||
+-                r.imagen.alto != alto_destino) {
++                r.imagen.alto < alto_destino) {
+               continue;
+             }
++            const uint32_t filas = (r.imagen.alto + 31) / 32;
+             const uint32_t delta = b - tb;
+             if (delta % bytes_tile || delta / bytes_tile >= por_fila * filas) continue;
+             const uint32_t indice = delta / bytes_tile;
+-            dx += (indice % por_fila) * 32;
+-            dy += (indice / por_fila) * 32;
++            const uint32_t off_x = (indice % por_fila) * 32;
++            const uint32_t off_y = (indice / por_fila) * 32;
++            if (off_y + alto_destino > r.imagen.alto) continue;
++            dx += off_x;
++            dy += off_y;
++            alto_textura = r.imagen.alto;
+             base = (base & ~0x1FFFFFFFu) | tb;
+             break;
+           }
+@@ -1238,8 +1248,8 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+       // textures: made 1264 wide, they went into an image of their own while the shaders, fetching 1280x720, read the
+       // older full one (the scene, the ghost and its mask from another box). AnchoResuelta keeps those in the full one.
+       const uint32_t ancho_resolve = uint32_t(x1 - x0);
+-      const uint32_t ancho_textura = AnchoResuelta(base & 0x1FFFFFFF, x0, ancho_resolve, pitch_destino, alto_destino);
+-      resuelta = ObtenerResuelta(base & 0x1FFFFFFF, ancho_textura, alto_destino, formato_destino,
++      const uint32_t ancho_textura = AnchoResuelta(base & 0x1FFFFFFF, x0, ancho_resolve, pitch_destino, alto_textura);
++      resuelta = ObtenerResuelta(base & 0x1FFFFFFF, ancho_textura, alto_textura, formato_destino,
+                                  (info_destino >> 24) & 0x1, false);
+     }
+     if (resuelta) {
+@@ -1250,16 +1260,33 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+       const uint32_t ancho = std::min(pedido_ancho, cabe_ancho);
+       const uint32_t alto = std::min(pedido_alto, cabe_alto);
+       // A scene larger than its resolved texture (an internal resolution above the front buffer's) is shrunk with
+-      // a linear blit, as the Vulkan path does; otherwise it is copied texel for texel.
++      // a linear blit, as the Vulkan path does; otherwise it is copied texel for texel. Ignore D3D9's 8-pixel
++      // resolve alignment padding (e.g. an 8x8 resolve rect into an 8x1 exposure texture is not a downscale).
++      const uint32_t cabe_ancho_alineado = (cabe_ancho + 7u) & ~7u;
++      const uint32_t cabe_alto_alineado = (cabe_alto + 7u) & ~7u;
+       const bool encoger = cabe_ancho && cabe_alto &&
+-                           (pedido_ancho * 4 >= cabe_ancho * 5 || pedido_alto * 4 >= cabe_alto * 5);
++                           ((pedido_ancho > cabe_ancho_alineado && pedido_ancho * 4 >= cabe_ancho * 5) ||
++                            (pedido_alto > cabe_alto_alineado && pedido_alto * 4 >= cabe_alto * 5));
+       // nfsmw_nativo_frontal_perezoso: the whole scene to the front buffer of the last Swap, not read back.
+       const int32_t maximo_lectura = REXCVAR_GET(nfsmw_nativo_leer_resueltas_texels);
+       const bool se_lee = maximo_lectura > 0 && uint64_t(ancho) * alto <= uint64_t(maximo_lectura);
+       const bool frontal_perezoso = REXCVAR_GET(nfsmw_nativo_frontal_perezoso);  // read each time: the game can switch it (ds2 safe mode)
+-      const bool frontal = frontal_perezoso && !frontal_apagado_ && base_resuelta == ultimo_frontal_ && !encoger &&
+-                           !se_lee && x0 == 0 && y0 == 0 && dx == 0 && dy == 0 && ancho == resuelta->imagen.ancho &&
+-                           alto == resuelta->imagen.alto;
++      const int32_t exp_color = int32_t(info_color << 6) >> 26;
++      const int32_t exp_copia = int32_t(info_destino << 10) >> 26;
++      const int32_t exp_neto = exp_color + exp_copia;
++      const float escala_rgb = exp_neto ? std::ldexp(1.0f, exp_neto) : 1.0f;
++      const float escala_a = (formato_color == 3 || formato_color == 12) ? 1.0f : escala_rgb;
++      if (exp_neto) {
++        static uint32_t exp_logs = 0;
++        if (exp_logs < 8) {
++          ++exp_logs;
++          REXLOG_INFO("[deko3d] exp_bias en copia: c_fmt={} d_fmt={} color_exp={} copy_exp={} -> escala_rgb={:.5f}",
++                      formato_color, formato_destino, exp_color, exp_copia, escala_rgb);
++        }
++      }
++      const bool frontal = frontal_perezoso && !frontal_apagado_ && !exp_neto && base_resuelta == ultimo_frontal_ &&
++                           !encoger && !se_lee && x0 == 0 && y0 == 0 && dx == 0 && dy == 0 &&
++                           ancho == resuelta->imagen.ancho && alto == resuelta->imagen.alto;
+       // What the resolve reads must be there: the useful area grows to it, a pending clear is done, the band too.
+       if (y1 > 0) {
+         destino_render->alto_usado =
+@@ -1283,7 +1310,8 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         // On the 3D engine, except the shrink (a linear blit) and the small resolves the game reads back (their
+         // read-back is a copy engine transfer: both go there, one after the other, with no barrier between).
+         if (encoger || se_lee ||
+-            !Copiar3D(*destino_render, uint32_t(x0), uint32_t(y0), ancho, alto, resuelta->imagen, dx, dy)) {
++            !Copiar3D(*destino_render, uint32_t(x0), uint32_t(y0), ancho, alto, resuelta->imagen, dx, dy, nullptr,
++                      false, escala_rgb, escala_a)) {
+           MarcarGpu(kGpuCopias);
+           AntesDeTransferir();
+           if (encoger) {
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index 3f46e66..cfea9d2 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -1153,7 +1153,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       continue;
+     }
+     const uint32_t info = r[kInfoColor[i]];
+-    const uint32_t formato = (info >> 16) & 0xF;
++    const uint32_t formato = uint32_t(xenos::GetStorageColorFormat(xenos::ColorRenderTargetFormat((info >> 16) & 0xF)));
+     if (DkImageFormat host; !FormatoDestinoColorDk(formato, host)) {
+       return Rechazar(200 + formato, "formato de destino de color todavia no soportado");
+     }
+@@ -1472,9 +1472,20 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   // --- Upload space for everything this draw needs from here on, all in one slot
+   const uint32_t bytes_indices =
+       con_indices && !indices_almacen.gpu ? (indices_de_16 ? n_indices * 2 : n_indices * 4) : 0;
++  uint32_t bytes_manuales = 0;
++  if (!entrada->manuales.empty()) {
++    for (uint32_t ranura : entrada->ranuras_manuales) {
++      const uint32_t d1 = r[kRegFetch + ranura * 2 + 1];
++      const uint32_t b = ((d1 >> 2) & 0xFFFFFF) * 4;
++      if (b <= (8u << 20)) {
++        bytes_manuales += b + 16;
++      }
++    }
++    bytes_manuales += 256 + DK_UNIFORM_BUF_ALIGNMENT;
++  }
+   const uint32_t bytes_vs = std::min<uint32_t>(p.vs->constantes_bytes, kRegistrosConstantes * 4);
+   const uint32_t bytes_ps = ps ? std::min<uint32_t>(ps->constantes_bytes, kRegistrosConstantes * 4) : 0;
+-  const uint32_t necesarios = bytes_vertices + bytes_indices + 16 + 3 * DK_UNIFORM_BUF_ALIGNMENT +
++  const uint32_t necesarios = bytes_vertices + bytes_indices + bytes_manuales + 16 + 3 * DK_UNIFORM_BUF_ALIGNMENT +
+                               std::max(bytes_vs, kUboBytesVs) + std::max(bytes_ps, kUboBytesPs) + kUboBytesCompartidas;
+   const uint32_t rebanada = nucleo_.config().mb_subida << 20;
+   if (necesarios > rebanada) {
