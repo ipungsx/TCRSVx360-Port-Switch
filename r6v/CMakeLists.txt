@@ -77,7 +77,7 @@ if(REXGLUE_PLATFORM_SWITCH)
     message(STATUS "r6v: icon ${R6V_ICON}")
     rexglue_switch_add_nro(r6v
         NAME "Rainbow Six: Vegas"
-        AUTHOR "r6v-nx"
+        AUTHOR "ipungsx"
         VERSION "${R6V_VERSION}"
         ICON "${R6V_ICON}")
 endif()
