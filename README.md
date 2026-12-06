@@ -1,5 +1,8 @@
 # r6v-nx
 
+Buy me a coffee, and support my next project, Thanks
+https://ko-fi.com/ipungsx https://saweria.co/ipungsx
+
 Nintendo Switch port of **Tom Clancy's Rainbow Six: Vegas** (Xbox 360) via static recompilation, based on [condemnedCOx360-Port-Switch](https://github.com/ipungsx/condemnedCOx360-Port-Switch) and [ds2-nx](https://github.com/VasilkovND/ds2-nx).
 
 The retail Xbox 360 PowerPC executable (`default.xex`) is statically recompiled to C++ with [ReXGlue](https://github.com/rexglue/rexglue-sdk) v0.10.0 and built for Switch on [rexglue-sdk-nx](https://github.com/nx-mod/rexglue-sdk-nx) using the native **deko3d** GPU backend and an offline Xenos-to-SPIR-V / Tegra X1 DKSH shader pipeline.
