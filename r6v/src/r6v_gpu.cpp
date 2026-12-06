@@ -93,8 +93,6 @@ REXCVAR_DECLARE(bool, nfsmw_nativo_ps_solo_alfa);
 // The renderer's shadow-map depth bias, given when the game sets none: Dead Space 2's shadow maps are 960 wide.
 REXCVAR_DECLARE(int32_t, nfsmw_dk_sombras_sesgo_pitch);
 REXCVAR_DECLARE(int32_t, nfsmw_dk_geometria_mb);
-REXCVAR_DECLARE(int32_t, nfsmw_dk_geometria_confianza);
-REXCVAR_DECLARE(int32_t, nfsmw_nativo_huellas_kb_fotograma);
 // The renderer's sampled change checks of geometry and textures stay at the SDK's defaults (sampled). Full fingerprints
 // were tried against the streaks (which were the vertex index and the computed-index fetches, not stale vertices):
 // they hashed 14-20 MB of vertices a frame and the ring thread went from 9 % to 40 % of a core.
@@ -296,12 +294,8 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     // R6V uses a 1280x720 reversed-Z depth-only prepass (z_func = GreaterEqual). Any synthetic
     // positive slope bias on depth-only passes makes all subsequent opaque lit draws fail Z-test.
     REXCVAR_SET(nfsmw_dk_sombras_sesgo_pitch, 16384);
-    // Static UE3 world geometry is immutable once streamed: bump persistent cache to 96 MB
-    // (manual-fetch + world buffers hit 60/64 MB in Mission 1 streets), re-hash stable buffers
-    // every 4 frames, and cap per-frame texture hash scans to 2 MB with zero visual loss.
+    // Larger persistent geometry cache: Mission 1 streets fill the default 64 MB.
     REXCVAR_SET(nfsmw_dk_geometria_mb, 96);
-    REXCVAR_SET(nfsmw_dk_geometria_confianza, 4);
-    REXCVAR_SET(nfsmw_nativo_huellas_kb_fotograma, 2048);
     // Telemetry (automatic captures, frame dumps, per-draw traces of light frames, CPU stack sampling) only with
     // telemetria.flag next to the NRO: it costs frames (the stack sampler stops every thread each millisecond).
     {

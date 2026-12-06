@@ -28,6 +28,8 @@
 #endif
 
 REXCVAR_DEFINE_BOOL(r6v_fxaa, false, "R6V", "FXAA in the output pass (options menu)");
+REXCVAR_DEFINE_BOOL(r6v_fsr1, false, "R6V", "AMD FSR 1.0 upscaling + RCAS sharpening in the output pass (options menu)");
+REXCVAR_DEFINE_INT32(r6v_fsr1_nitidez, 75, "R6V", "FSR 1.0 RCAS sharpness 0..100 (options menu)").range(0, 100);
 REXCVAR_DEFINE_BOOL(r6v_grano_pelicula, true, "R6V", "The film grain of the composite pass (options menu)");
 REXCVAR_DEFINE_BOOL(r6v_luz_volumetrica, true, "R6V",
                     "The volumetric light shafts (options menu). false = not drawn, a little less GPU");
@@ -38,6 +40,7 @@ REXCVAR_DEFINE_INT32(r6v_gamma, 100, "R6V", "Gamma in the output pass in hundred
 REXCVAR_DECLARE(int32_t, r6v_gpu_portatil_mhz);        // r6v_app.h
 #if R6V_DEKO3D
 REXCVAR_DECLARE(int32_t, nfsmw_nativo_anisotropico);   // sdk/src/x360/deko/texturas.cpp
+REXCVAR_DECLARE(int32_t, nfsmw_dk_escala_resolucion);  // sdk/src/x360/deko/destinos.cpp
 #endif
 REXCVAR_DECLARE(double, input_vibracion_fuerza);        // sdk/src/input/switch/switch_input_driver.cpp
 REXCVAR_DECLARE(bool, switch_contador_fps);              // sdk/src/input/switch/switch_input_driver.cpp
@@ -84,6 +87,28 @@ std::vector<Fila>& Filas() {
   static std::vector<Fila> filas = [] {
     std::vector<Fila> f;
     // The handheld GPU clock through Horizon's own profiles (not an overclock). Docked is always 768 MHz.
+#if R6V_DEKO3D
+    f.push_back({"RESOLUTION", "nfsmw_dk_escala_resolucion",
+                 {"100% 720P", "87% 630P", "75% 540P", "62% 450P", "50% 360P"},
+                 {"1000", "875", "750", "625", "500"},
+                 [] { return Cercano({1000, 875, 750, 625, 500}, REXCVAR_GET(nfsmw_dk_escala_resolucion)); },
+                 [](size_t i) {
+                   rex::cvar::SetFlagByName("nfsmw_dk_escala_resolucion",
+                                            std::array{"1000", "875", "750", "625", "500"}[i]);
+                 },
+                 true});
+    f.push_back({"FSR 1.0 UPSCALING", "r6v_fsr1", {"OFF", "ON"}, {"false", "true"},
+                 [] { return size_t(REXCVAR_GET(r6v_fsr1)); },
+                 [](size_t i) { REXCVAR_SET(r6v_fsr1, i == 1); }, false});
+    f.push_back({"FSR SHARPNESS", "r6v_fsr1_nitidez", {"0%", "25%", "50%", "75%", "100%"},
+                 {"0", "25", "50", "75", "100"},
+                 [] { return Cercano({0, 25, 50, 75, 100}, REXCVAR_GET(r6v_fsr1_nitidez)); },
+                 [](size_t i) {
+                   static constexpr int32_t kNit[] = {0, 25, 50, 75, 100};
+                   REXCVAR_SET(r6v_fsr1_nitidez, kNit[i]);
+                 },
+                 false});
+#endif
     f.push_back({"GPU (HANDHELD)", "r6v_gpu_portatil_mhz", {"307 MHZ", "384 MHZ", "460 MHZ"}, {"0", "384", "460"},
                  [] { return Cercano({0, 384, 460}, REXCVAR_GET(r6v_gpu_portatil_mhz)); },
                  [](size_t i) {
@@ -99,9 +124,6 @@ std::vector<Fila>& Filas() {
 #endif
     f.push_back({"ANTI-ALIASING", "r6v_fxaa", {"OFF", "FXAA"}, {"false", "true"},
                  [] { return size_t(REXCVAR_GET(r6v_fxaa)); }, [](size_t i) { REXCVAR_SET(r6v_fxaa, i == 1); }, false});
-    f.push_back({"FILM GRAIN", "r6v_grano_pelicula", {"OFF", "ON"}, {"false", "true"},
-                 [] { return size_t(REXCVAR_GET(r6v_grano_pelicula)); },
-                 [](size_t i) { REXCVAR_SET(r6v_grano_pelicula, i == 1); }, false});
     f.push_back({"VOLUMETRIC LIGHT", "r6v_luz_volumetrica", {"OFF", "ON"}, {"false", "true"},
                  [] { return size_t(REXCVAR_GET(r6v_luz_volumetrica)); },
                  [](size_t i) { REXCVAR_SET(r6v_luz_volumetrica, i == 1); }, false});
@@ -163,7 +185,7 @@ std::string Relleno(std::string s, size_t ancho) {
 void Pintar(const Estado& e) {
   const auto& filas = Filas();
   std::vector<std::string> lineas;
-  lineas.push_back("\x02" "R6V: CRIMINAL ORIGINS - SETTINGS");
+  lineas.push_back("\x02" "RAINBOW SIX: VEGAS - GRAPHICS");
   lineas.push_back("");
   for (size_t i = 0; i < filas.size(); ++i) {
     const Fila& f = filas[i];
@@ -173,9 +195,12 @@ void Pintar(const Estado& e) {
     lineas.push_back(linea);
   }
   lineas.push_back("");
-  lineas.push_back("\x03" " ! APPLIES AT THE NEXT START. DOCKED GPU: 768 MHZ");
-  lineas.push_back("\x03" " UP/DOWN: ROW  LEFT/RIGHT: CHANGE  A: SAVE  B: CLOSE");
-  if (!e.aviso.empty()) lineas.push_back("\x02 " + e.aviso);
+  if (!e.aviso.empty()) {
+    lineas.push_back("\x02 " + e.aviso);
+  } else {
+    lineas.push_back("\x03" " ! NEXT START. DOCKED GPU: 768 MHZ");
+  }
+  lineas.push_back("\x03" " UP/DN: ROW  L/R: SET  A: SAVE  B: CLOSE");
 #if R6V_DEKO3D
   rex::ui::FijarSuperposicion(std::move(lineas));
 #else
@@ -249,6 +274,8 @@ bool Filtro(size_t ranura, uint64_t botones) {
 class Ganchos : public rex::x360::RenderHooks {
  public:
   bool Fxaa() override { return REXCVAR_GET(r6v_fxaa); }
+  bool Fsr1() override { return REXCVAR_GET(r6v_fsr1); }
+  float Fsr1Nitidez() override { return float(REXCVAR_GET(r6v_fsr1_nitidez)) / 100.0f; }
   rex::x360::PostProcess Posproceso() override {
     rex::x360::PostProcess p;
     const int32_t brillo = REXCVAR_GET(r6v_brillo), gamma = REXCVAR_GET(r6v_gamma);
