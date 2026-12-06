@@ -7,31 +7,6 @@ The retail Xbox 360 PowerPC executable (`default.xex`) is statically recompiled 
 > [!IMPORTANT]
 > **Bring your own game:** You must provide your own legally obtained copy of the retail Xbox 360 disc (`game/`). No copyrighted game data (`default.xex`, maps, textures, audio) is included in this repository or its releases.
 
----
-
-## Current Status (`v0.1.1`)
-
-| Area | Status | Notes |
-|---|---|---|
-| Static Recompilation (`default.xex`) | Working | 279 generated C++ units with 0 analysis errors; `setjmp`/`longjmp`, leaf vtable methods, and `bctr` switch tables recovered. |
-| Intro Videos & Menus | Working | Ubisoft / Unreal Technology Bink intros, title screen, menus, and audio playback. |
-| Mission 1 Gameplay (`deko3d` on Switch) | Playable | Verified on Nintendo Switch hardware through helicopter intro, fast-rope, and street combat. Reversed-Z prepass, EDRAM aliasing, `k_2_10_10_10_FLOAT` HDR clamp, particle NaN/Inf sanitization, and predicated tiling all active. |
-| Shaders (`r6v_shaders.dslib` + DKSH) | Working | 2,196 SPIR-V shaders (1,603 unique) compiled cleanly with native `LoopStart`/`LoopEnd` loop emission; 2,895 Tegra X1 DKSH variants precompiled with `uam 1.1.0`. |
-| Graphics Settings & AMD FSR 1.0 | Working | In-game overlay (`ZL + ZR + Minus`) with internal resolution scaling (`720p` down to `360p`), 2-pass FSR 1.0 (EASU + RCAS), sharpness control, handheld GPU clock, and persistent `r6v_opciones.toml`. |
-
----
-
-## Supported Retail Build
-
-The guest addresses in [`r6v/recomp/r6v_functions.toml`](r6v/recomp/r6v_functions.toml) and [`r6v/recomp/r6v_leaf_functions.toml`](r6v/recomp/r6v_leaf_functions.toml) target this Xbox 360 disc build:
-
-- **Title ID:** `555307D6`
-- **Media ID:** `5CB271BD`
-- **Version:** `0.0.0.1` (`2006-11-05`)
-- **`default.xex` SHA-256:** `ded7a3844267eb7790e90e0dea7bb4623418c9d9fdc7ace5dcb25f4fe6ad9eea`
-
----
-
 ## In-Game Graphics Menu (`ZL + ZR + Minus`)
 
 Press **`ZL + ZR + Minus`** at any time during gameplay to open the graphics overlay. Use **D-Pad / Left Stick** to adjust values, **A** to save to `r6v_opciones.toml` next to `r6v.nro`, and **B** to close.
