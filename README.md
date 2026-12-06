@@ -10,6 +10,17 @@ The retail Xbox 360 PowerPC executable (`default.xex`) is statically recompiled 
 > [!IMPORTANT]
 > **Bring your own game:** You must provide your own legally obtained copy of the retail Xbox 360 disc (`game/`). No copyrighted game data (`default.xex`, maps, textures, audio) is included in this repository or its releases.
 
+---
+
+## Preview (Nintendo Switch Hardware)
+
+<p align="center">
+  <img src="docs/screenshots/main_menu.jpg" alt="Main Menu on Nintendo Switch" width="420" />
+  <img src="docs/screenshots/mission1_gameplay.jpg" alt="Mission 1 Gameplay on Nintendo Switch" width="420" />
+</p>
+
+---
+
 ## In-Game Graphics Menu (`ZL + ZR + Minus`)
 
 Press **`ZL + ZR + Minus`** at any time during gameplay to open the graphics overlay. Use **D-Pad / Left Stick** to adjust values, **A** to save to `r6v_opciones.toml` next to `r6v.nro`, and **B** to close.
