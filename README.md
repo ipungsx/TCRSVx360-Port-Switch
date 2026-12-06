@@ -45,7 +45,7 @@ Press **`ZL + ZR + Minus`** at any time during gameplay to open the graphics ove
 
 ## Nintendo Switch Installation
 
-1. Download `r6v.nro`, `r6v_shaders.dslib`, and `shadercache_dksh.bin` from the [Releases](https://github.com/ipungsx/TCRSVPortSWitch/releases) page (or build from source below).
+1. Download `r6v.nro`, `r6v_shaders.dslib`, and `shadercache_dksh.bin` from the [Releases](https://github.com/ipungsx/TCRSVx360-Port-Switch/releases) page (or build from source below).
 2. Extract your retail Xbox 360 disc into a `game/` folder (using `python3 r6v/tools/stage_sd.py "Rainbow Six Vegas.iso" -o game` or any Xbox 360 ISO extractor).
 3. Copy the files to your Switch SD card:
 
@@ -90,8 +90,8 @@ See [INSTALL.md](INSTALL.md) for full prerequisites and troubleshooting.
 
 ```bash
 # 1. Clone with submodules
-git clone --recursive https://github.com/ipungsx/TCRSVPortSWitch.git
-cd TCRSVPortSWitch
+git clone --recursive https://github.com/ipungsx/TCRSVx360-Port-Switch.git
+cd TCRSVx360-Port-Switch
 
 # 2. Extract your retail Xbox 360 disc
 python3 r6v/tools/stage_sd.py "path/to/Rainbow Six Vegas.iso" -o game
