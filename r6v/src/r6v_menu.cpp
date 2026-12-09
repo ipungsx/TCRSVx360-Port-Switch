@@ -41,6 +41,8 @@ REXCVAR_DECLARE(int32_t, r6v_gpu_portatil_mhz);        // r6v_app.h
 #if R6V_DEKO3D
 REXCVAR_DECLARE(int32_t, nfsmw_nativo_anisotropico);   // sdk/src/x360/deko/texturas.cpp
 REXCVAR_DECLARE(int32_t, nfsmw_dk_escala_resolucion);  // sdk/src/x360/deko/destinos.cpp
+REXCVAR_DECLARE(bool, r6v_tiling_unico);               // r6v_gpu.cpp
+REXCVAR_DECLARE(bool, r6v_oclusion_real);              // r6v_gpu.cpp
 #endif
 REXCVAR_DECLARE(double, input_vibracion_fuerza);        // sdk/src/input/switch/switch_input_driver.cpp
 REXCVAR_DECLARE(bool, switch_contador_fps);              // sdk/src/input/switch/switch_input_driver.cpp
@@ -127,6 +129,14 @@ std::vector<Fila>& Filas() {
     f.push_back({"VOLUMETRIC LIGHT", "r6v_luz_volumetrica", {"OFF", "ON"}, {"false", "true"},
                  [] { return size_t(REXCVAR_GET(r6v_luz_volumetrica)); },
                  [](size_t i) { REXCVAR_SET(r6v_luz_volumetrica, i == 1); }, false});
+#if R6V_DEKO3D
+    f.push_back({"SINGLE-PASS TILING", "r6v_tiling_unico", {"OFF", "ON"}, {"false", "true"},
+                 [] { return size_t(REXCVAR_GET(r6v_tiling_unico)); },
+                 [](size_t i) { REXCVAR_SET(r6v_tiling_unico, i == 1); }, false});
+    f.push_back({"OCCLUSION CULLING", "r6v_oclusion_real", {"OFF", "ON"}, {"false", "true"},
+                 [] { return size_t(REXCVAR_GET(r6v_oclusion_real)); },
+                 [](size_t i) { REXCVAR_SET(r6v_oclusion_real, i == 1); }, false});
+#endif
     {
       Fila b{"BRIGHTNESS", "r6v_brillo", {}, {}, [] { return size_t(REXCVAR_GET(r6v_brillo) + 5); },
              [](size_t i) { REXCVAR_SET(r6v_brillo, int32_t(i) - 5); }, false};
@@ -186,7 +196,6 @@ void Pintar(const Estado& e) {
   const auto& filas = Filas();
   std::vector<std::string> lineas;
   lineas.push_back("\x02" "RAINBOW SIX: VEGAS - GRAPHICS");
-  lineas.push_back("");
   for (size_t i = 0; i < filas.size(); ++i) {
     const Fila& f = filas[i];
     const size_t v = std::min(f.Indice(), f.textos.size() - 1);
@@ -194,7 +203,6 @@ void Pintar(const Estado& e) {
     if (f.al_reiniciar) linea += " !";
     lineas.push_back(linea);
   }
-  lineas.push_back("");
   if (!e.aviso.empty()) {
     lineas.push_back("\x02 " + e.aviso);
   } else {

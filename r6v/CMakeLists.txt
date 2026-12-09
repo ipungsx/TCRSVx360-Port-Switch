@@ -44,7 +44,7 @@ target_include_directories(r6v PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../shaders
     ${REXSDK_DIR}/thirdparty/xxHash)
 
-set(R6V_VERSION "0.1.0")
+set(R6V_VERSION "0.1.2")
 execute_process(COMMAND git rev-parse --short=10 HEAD WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
                 OUTPUT_VARIABLE R6V_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 if(NOT R6V_COMMIT)

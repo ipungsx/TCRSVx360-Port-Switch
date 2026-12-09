@@ -1,0 +1,46 @@
+diff --git a/include/rex/x360/deko/geometria.h b/include/rex/x360/deko/geometria.h
+index 2a5d0af..163edfa 100644
+--- a/include/rex/x360/deko/geometria.h
++++ b/include/rex/x360/deko/geometria.h
+@@ -134,6 +134,7 @@ class AlmacenGeometria {
+     uint32_t confirmadas = 0;      // checks in a row that found it unchanged (nfsmw_dk_geometria_confianza)
+     uint8_t fase = 0;              // the next phase its sampled check reads (rotates per entry)
+     bool fases_validas = false;    // fases[] describe the stored content (ranges of more than kFases lines)
++    bool sin_muestreo = false;     // this entry disagreed with sampling: always full-hash it, keep sampling for others
+     uint64_t fases[8] = {};        // the hash of each phase of its 64-byte lines (Huellas)
+   };
+ 
+diff --git a/src/x360/deko/geometria.cpp b/src/x360/deko/geometria.cpp
+index 97302bb..d225185 100644
+--- a/src/x360/deko/geometria.cpp
++++ b/src/x360/deko/geometria.cpp
+@@ -232,7 +232,7 @@ AlmacenGeometria::Resultado AlmacenGeometria::Consultar(const uint8_t* datos, ui
+   // A stored range with its phase hashes: one eighth of its lines (rotating, so every line is read at least once
+   // every kFases frames) plus the first and the last. The guard: the first kMuestrasGuardia sampled checks also hash
+   // everything, and one disagreement switches sampling off.
+-  if (e.tam && e.fases_validas && muestreo_) {
++  if (e.tam && e.fases_validas && !e.sin_muestreo && muestreo_) {
+     // Per entry, not from the frame: with checks only 1 frame in confianza, a frame-based phase would read only some
+     // of the phases.
+     const uint32_t fase = e.fase;
+@@ -260,10 +260,16 @@ AlmacenGeometria::Resultado AlmacenGeometria::Consultar(const uint8_t* datos, ui
+         return {&e, gpu_ + e.offset, e.vmin, e.vmax};
+       }
+       ++estadisticas_.desacuerdos;
+-      muestreo_ = false;
+-      Registro("[dk] geometria: la MUESTRA de un rango de %u bytes no vio un cambio que la huella completa si: se APAGA "
+-               "el muestreo (tras %llu comprobaciones por muestra)",
+-               bytes, static_cast<unsigned long long>(estadisticas_.muestreos));
++      e.sin_muestreo = true;
++      e.fases_validas = false;
++      if (estadisticas_.desacuerdos >= 64) {
++        muestreo_ = false;
++        Registro("[dk] geometria: %llu desacuerdos en muestreo: se APAGA globalmente",
++                 static_cast<unsigned long long>(estadisticas_.desacuerdos));
++      } else if (estadisticas_.desacuerdos <= 4) {
++        Registro("[dk] geometria: rango de %u bytes marcado sin muestreo (desacuerdo #%llu)",
++                 bytes, static_cast<unsigned long long>(estadisticas_.desacuerdos));
++      }
+     }
+     // The sample changed (or disagreed): the whole path below decides.
+   }

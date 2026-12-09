@@ -161,6 +161,8 @@ REXCVAR_DEFINE_INT32(r6v_trazas_max, 20, "R6V", "Trazas de fotograma como mucho"
 REXCVAR_DEFINE_BOOL(r6v_perfil_pilas, true, "R6V",
                     "Crea logs/rex/perfil_pilas.flag al arrancar: el perfil de CPU muestrea las pilas de cada hilo "
                     "(rex_perfil.log), algo mas lento");
+REXCVAR_DEFINE_BOOL(r6v_tiling_unico, true, "R6V",
+                    "Render 1280x720 predicated tiling in a single full-screen pass instead of two 384+336 tiles");
 #endif
 
 namespace r6v::gpu {
@@ -469,6 +471,9 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       }
     }
 #endif
+    if (index == rex::graphics::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR) {
+      tile_br_activo_ = false;
+    }
     registers_[index] = value;
     // Scratch registers are mirrored to memory (SCRATCH_ADDR) for the ones SCRATCH_UMSK selects: the game
     // waits on those values to know where the GPU is.
@@ -572,7 +577,8 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     while (active_.load(std::memory_order_acquire)) {
       {
         std::unique_lock<std::mutex> lock(ring_mutex_);
-        ring_cv_.wait_for(lock, std::chrono::milliseconds(4), [&] {
+        const auto wait_ms = pending_queries_.empty() ? std::chrono::milliseconds(4) : std::chrono::milliseconds(1);
+        ring_cv_.wait_for(lock, wait_ms, [&] {
           return !active_.load(std::memory_order_acquire) ||
                  write_pointer_.load(std::memory_order_acquire) != read ||
                  ring_generation_.load(std::memory_order_acquire) != generation;
@@ -594,6 +600,10 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       }
       const uint32_t written = write_pointer_.load(std::memory_order_acquire) & (words - 1);
       if (written == read) {
+        if (destinos_ && !pending_queries_.empty()) {
+          destinos_->EnviarOclusiones();
+          PollQueries();
+        }
         continue;
       }
       Reader reader;
@@ -742,7 +752,8 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
 
   void PacketType3(Reader& data, uint32_t packet, uint32_t count, int depth) {
     const uint32_t opcode = (packet >> 8) & 0x7F;
-    if ((packet & 0x1) && (!(bin_select_ & bin_mask_) || opcode == xenos::PM4_XE_SWAP)) {
+    const uint64_t eff_mask = (REXCVAR_GET(r6v_tiling_unico) && bin_mask_ == 1) ? 3ull : bin_mask_;
+    if ((packet & 0x1) && (!(bin_select_ & eff_mask) || opcode == xenos::PM4_XE_SWAP)) {
 #if R6V_DEKO3D
       ++frame_.predicated_skipped;
 #endif
@@ -761,7 +772,13 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
         break;
       }
       case xenos::PM4_XE_SWAP:
+        RestaurarTileBr();
+        tile0_expandido_ = false;
         FlushDeferredClears(false);
+        if (destinos_ && !pending_queries_.empty()) {
+          destinos_->EnviarOclusiones();
+          PollQueries();
+        }
 #if R6V_DEKO3D
         FrameTraceSwap();
 #endif
@@ -1065,7 +1082,36 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
                         (Register(g::XE_GPU_REG_RB_COPY_DEST_PITCH) >> 16) & 0x3FFF,
                         (Register(g::XE_GPU_REG_RB_COPY_DEST_INFO) >> 7) & 0x3F);
           }
-          destinos_->Copiar(rex::x360::LeerRegistrosCopia(registers_.data()));
+          RestaurarTileBr();
+          auto copia = rex::x360::LeerRegistrosCopia(registers_.data());
+          if (REXCVAR_GET(r6v_tiling_unico) && tile0_expandido_) {
+            const uint32_t pitch = copia.rb_surface_info & 0x3FFF;
+            const uint32_t c0_base = copia.rb_color_info[0] & 0xFFF;
+            const uint32_t src = copia.rb_copy_control & 0x7;
+            const uint32_t dest_h = (copia.rb_copy_dest_pitch >> 16) & 0x3FFF;
+            const int32_t vy = int32_t(((copia.pa_sc_window_offset >> 16) & 0x7FFF) << 17) >> 17;
+            if (pitch == 1280 && c0_base == 0x300 && src == 0) {
+              if (vy == 0 && dest_h == 720) {
+                if (!tile_full_rect_) {
+                  tile_full_rect_ = memory_->SystemHeapAlloc(32, 32, rex::memory::kSystemHeapPhysical);
+                  if (tile_full_rect_) {
+                    const float rect[6] = {0.0f, 0.0f, 1280.0f, 0.0f, 0.0f, 720.0f};
+                    std::memcpy(memory_->TranslateVirtual<uint8_t*>(tile_full_rect_), rect, sizeof(rect));
+                  }
+                }
+                if (tile_full_rect_) {
+                  const uint32_t phys = memory_->GetPhysicalAddress(tile_full_rect_);
+                  copia.fetch_vertices[0] = (phys & ~uint32_t(0x3)) | uint32_t(xenos::FetchConstantType::kVertex);
+                  copia.fetch_vertices[1] = (6u << 2) | uint32_t(xenos::Endian::kNone);
+                  copia.pa_sc_window_scissor_br = (copia.pa_sc_window_scissor_br & 0xFFFFu) | (720u << 16);
+                }
+              } else if (vy == -384) {
+                tile0_expandido_ = false;
+                break;  // Tile 1 resolve already covered by expanded Tile 0
+              }
+            }
+          }
+          destinos_->Copiar(copia);
           break;
         }
         Draw();
@@ -1232,6 +1278,15 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     // Depth only (RB_MODECONTROL 5): the GPU runs no pixel shader, so the VS is enough.
     const bool depth_only = (Register(g::XE_GPU_REG_RB_MODECONTROL) & 0x7) == 5;
     const uint32_t msaa = (Register(g::XE_GPU_REG_RB_SURFACE_INFO) >> 16) & 0x3;
+    if (REXCVAR_GET(r6v_tiling_unico) && tile0_expandido_ && !(msaa && REXCVAR_GET(r6v_msaa_cuarto_de_resolucion))) {
+      const uint32_t pitch = Register(g::XE_GPU_REG_RB_SURFACE_INFO) & 0x3FFF;
+      const uint32_t c0_base = Register(g::XE_GPU_REG_RB_COLOR_INFO) & 0xFFF;
+      const uint32_t mode = Register(g::XE_GPU_REG_RB_MODECONTROL) & 0x7;
+      const int32_t vy = int32_t(((Register(g::XE_GPU_REG_PA_SC_WINDOW_OFFSET) >> 16) & 0x7FFF) << 17) >> 17;
+      if (pitch == 1280 && c0_base == 0x300 && mode == 4 && vy == -384) {
+        return;
+      }
+    }
     // Which way the scene's depth test goes, for the depth value of the emulated clears.
     if (!msaa && (Register(g::XE_GPU_REG_RB_DEPTHCONTROL) & 0x2)) {
       const uint32_t zfunc = (Register(g::XE_GPU_REG_RB_DEPTHCONTROL) >> 4) & 0x7;
@@ -1387,6 +1442,35 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       std::memcpy(grano.data(), &registers_[kRegGrano], sizeof(grano));
       std::fill_n(&registers_[kRegGrano], 4, 0u);
       request.generacion_constantes_ps = ++generacion_constantes_ps_;
+    }
+    // Single-pass de-tiling: expand Tile 0 (0..384) to full 0..720 and keep it active across consecutive Tile 0 draws.
+    bool es_tile0 = false;
+    if (REXCVAR_GET(r6v_tiling_unico) && !(msaa && REXCVAR_GET(r6v_msaa_cuarto_de_resolucion))) {
+      namespace g = rex::graphics;
+      const uint32_t pitch = Register(g::XE_GPU_REG_RB_SURFACE_INFO) & 0x3FFF;
+      const uint32_t c0_base = Register(g::XE_GPU_REG_RB_COLOR_INFO) & 0xFFF;
+      const uint32_t mode = Register(g::XE_GPU_REG_RB_MODECONTROL) & 0x7;
+      if (pitch == 1280 && c0_base == 0x300 && mode == 4) {
+        const int32_t vy = int32_t(((Register(g::XE_GPU_REG_PA_SC_WINDOW_OFFSET) >> 16) & 0x7FFF) << 17) >> 17;
+        if (vy == 0) {
+          const uint32_t tl = Register(g::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL);
+          const uint32_t br = Register(g::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR);
+          if (((tl >> 16) & 0x3FFF) == 0 && (tile_br_activo_ || ((br >> 16) & 0x3FFF) == 384)) {
+            es_tile0 = true;
+            tile0_expandido_ = true;
+            if (!tile_br_activo_) {
+              tile_br_guardado_ = br;
+              tile_br_activo_ = true;
+              registers_[g::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR] = (br & 0xFFFFu) | (720u << 16);
+              request.generacion_encuadre = ++generacion_encuadre_;
+            }
+          }
+        }
+      }
+    }
+    if (!es_tile0 && tile_br_activo_) {
+      RestaurarTileBr();
+      request.generacion_encuadre = generacion_encuadre_;
     }
     ++enviados_;
     const bool drawn = destinos_->Dibujar(request);
@@ -2107,41 +2191,22 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
   }
 #endif
 
-  // EVENT_WRITE_ZPD, as the SDK's CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD: D3D marks the
-  // structure with 0xFFFFFEED on Issue(END). With r6v_oclusion_real the renderer counts on the GPU the samples drawn
-  // between begin and end (sdk-patches/0017, as ds3-nx); the game is answered at once, never kept waiting for the GPU,
-  // with the count the same structure got last time (a frame or two old; the fixed "visible" count the first time).
-  // The suspect for the black final fight (the room stops being drawn, a square around ghost Nicole stays): the game
-  // measures how much of her is on screen, and always "visible" would keep its hallucination at the maximum.
-  void OcclusionQuery(uint32_t address) {
-    if (!address) {
-      return;
-    }
-    const uint32_t kQueryFinished = rex::byte_swap(0xFFFFFEEDu);  // written big-endian, the struct is LE
-    auto* counts = memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(address);
-    const bool end_via_z_pass = counts->ZPass_A == kQueryFinished || counts->ZPass_B == kQueryFinished;
-    const bool end_via_z_fail = counts->ZFail_A == kQueryFinished || counts->ZFail_B == kQueryFinished;
-    std::memset(counts, 0, sizeof(*counts));
-    const uint32_t query = address & ~UINT32_C(0x3F);
-    const bool real = destinos_ && REXCVAR_GET(r6v_oclusion_real);
-    if (real) PollQueries();
-    if (!end_via_z_pass && !end_via_z_fail) {
-      if (real) destinos_->EmpezarOclusion(query);
-      return;
-    }
-    uint32_t n = real ? kFakeSampleCount : uint32_t(std::max(REXCVAR_GET(r6v_oclusion_muestras), 0));
-    if (real) {
-      if (const uint64_t ticket = destinos_->TerminarOclusionAsincrona(query)) {
-        pending_queries_.push_back({query, ticket});
-        if (pending_queries_.size() > 4096) pending_queries_.pop_front();
-      }
-      if (const auto it = query_counts_.find(query); it != query_counts_.end()) n = it->second;
-    }
-    counts->ZPass_A = n;
+  // Write a completed occlusion sample count to guest memory. ZPass_A is written last with a release fence so the
+  // guest D3D9 GetData() poll (which checks ZPass_A != 0xFFFFFEED) never observes a half-written struct.
+  void WriteOcclusionResult(uint32_t end_address, uint32_t n, bool from_gpu) {
+    if (!end_address) return;
+    auto* counts = memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(end_address);
+    counts->Total_B = 0;
+    counts->ZPass_B = 0;
+    counts->ZFail_A = 0;
+    counts->ZFail_B = 0;
+    counts->StencilFail_A = 0;
+    counts->StencilFail_B = 0;
     counts->Total_A = n;
-    // What the game is told: every 1000 ended queries, how many got a GPU count and a few of the answers.
+    std::atomic_thread_fence(std::memory_order_release);
+    counts->ZPass_A = n;
     ++consultas_terminadas_;
-    if (real && n != kFakeSampleCount) ++consultas_medidas_;
+    if (from_gpu) ++consultas_medidas_;
     if (respuestas_.size() < 12) respuestas_.push_back(n);
     if (consultas_terminadas_ % 1000 == 0) {
       std::string lista;
@@ -2152,25 +2217,76 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     }
   }
 
-  // The GPU's counts that came back, in order, kept by structure for the next time the game ends that query.
+  // EVENT_WRITE_ZPD: Xbox 360 D3D9 pairs a 32-byte begin struct (base + 0x00) and a 32-byte end struct (base + 0x20)
+  // and marks the end struct with 0xFFFFFEED on Issue(END). UE3 recycles query pool slots across different objects
+  // every frame, so we MUST NOT answer with a previous frame's cached count for that slot; instead we leave 0xFFFFFEED
+  // in place until the GPU finishes this exact query and write its true sample count in PollQueries().
+  void OcclusionQuery(uint32_t address) {
+    if (!address) {
+      return;
+    }
+    const uint32_t kQueryFinished = rex::byte_swap(0xFFFFFEEDu);  // written big-endian, the struct is LE
+    auto* counts = memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(address);
+    const bool end_via_z_pass = counts->ZPass_A == kQueryFinished || counts->ZPass_B == kQueryFinished;
+    const bool end_via_z_fail = counts->ZFail_A == kQueryFinished || counts->ZFail_B == kQueryFinished;
+    const uint32_t query = address & ~UINT32_C(0x3F);
+    const bool real = destinos_ && REXCVAR_GET(r6v_oclusion_real);
+    if (destinos_ && !pending_queries_.empty()) PollQueries();
+    if (!end_via_z_pass && !end_via_z_fail) {
+      std::memset(counts, 0, sizeof(*counts));
+      // If UE3 recycled this query slot before an older GPU query on it finished, drop the stale writeback.
+      for (auto& pq : pending_queries_) {
+        if (pq.query == query) pq.end_address = 0;
+      }
+      if (real) destinos_->EmpezarOclusion(query);
+      return;
+    }
+    if (real) {
+      if (const uint64_t ticket = destinos_->TerminarOclusionAsincrona(query)) {
+        pending_queries_.push_back({query, address, ticket});
+        if (pending_queries_.size() > 4096) {
+          const auto dropped = pending_queries_.front();
+          pending_queries_.pop_front();
+          WriteOcclusionResult(dropped.end_address, kFakeSampleCount, false);
+        }
+        return;  // Leave 0xFFFFFEED intact until PollQueries() writes this query's real GPU count.
+      }
+      WriteOcclusionResult(address, kFakeSampleCount, false);
+      return;
+    }
+    const uint32_t n = uint32_t(std::max(REXCVAR_GET(r6v_oclusion_muestras), 0));
+    WriteOcclusionResult(address, n, false);
+  }
+
+  // Write completed GPU occlusion counts directly into each query's guest end struct.
   void PollQueries() {
+    if (!REXCVAR_GET(r6v_oclusion_real)) {
+      while (!pending_queries_.empty()) {
+        const auto pq = pending_queries_.front();
+        pending_queries_.pop_front();
+        WriteOcclusionResult(pq.end_address, kFakeSampleCount, false);
+      }
+      return;
+    }
     while (!pending_queries_.empty()) {
       uint64_t samples = 0;
       if (!destinos_->ResultadoOclusion(pending_queries_.front().ticket, samples)) {
         break;  // the later ones are in later work
       }
-      query_counts_[pending_queries_.front().query] = uint32_t(std::min<uint64_t>(samples, INT32_MAX));
+      const auto pq = pending_queries_.front();
       pending_queries_.pop_front();
+      if (pq.end_address) {
+        WriteOcclusionResult(pq.end_address, uint32_t(std::min<uint64_t>(samples, INT32_MAX)), true);
+      }
     }
-    if (query_counts_.size() > 8192) query_counts_.clear();
   }
 
   struct PendingQuery {
-    uint32_t query;   // the 64-byte structure
-    uint64_t ticket;  // the renderer's
+    uint32_t query;        // the 64-byte begin/end pair base
+    uint32_t end_address;  // guest physical address of the 32-byte end struct (0 if invalidated)
+    uint64_t ticket;       // the renderer's
   };
-  std::deque<PendingQuery> pending_queries_;               // ended, the GPU has not counted them yet
-  std::unordered_map<uint32_t, uint32_t> query_counts_;  // by structure: the last count the GPU gave
+  std::deque<PendingQuery> pending_queries_;                 // ended, waiting for GPU counter readback
   uint64_t consultas_terminadas_ = 0, consultas_medidas_ = 0;  // the log's summary of what the game is told
   std::vector<uint32_t> respuestas_;
 
@@ -2187,6 +2303,19 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
   std::vector<uint32_t> registers_;
   uint64_t bin_mask_ = ~uint64_t(0);
   uint64_t bin_select_ = ~uint64_t(0);
+  void RestaurarTileBr() {
+    if (!tile_br_activo_) return;
+    registers_[rex::graphics::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR] = tile_br_guardado_;
+    tile_br_activo_ = false;
+#if R6V_DEKO3D
+    ++generacion_encuadre_;
+#endif
+  }
+
+  bool tile0_expandido_ = false;
+  bool tile_br_activo_ = false;
+  uint32_t tile_br_guardado_ = 0;
+  uint32_t tile_full_rect_ = 0;
 
   std::atomic<uint32_t> callback_{0};
   std::atomic<uint32_t> callback_data_{0};
