@@ -161,8 +161,22 @@ REXCVAR_DEFINE_INT32(r6v_trazas_max, 20, "R6V", "Trazas de fotograma como mucho"
 REXCVAR_DEFINE_BOOL(r6v_perfil_pilas, true, "R6V",
                     "Crea logs/rex/perfil_pilas.flag al arrancar: el perfil de CPU muestrea las pilas de cada hilo "
                     "(rex_perfil.log), algo mas lento");
-REXCVAR_DEFINE_BOOL(r6v_tiling_unico, true, "R6V",
+REXCVAR_DEFINE_BOOL(r6v_tiling_unico, false, "R6V",
                     "Render 1280x720 predicated tiling in a single full-screen pass instead of two 384+336 tiles");
+REXCVAR_DEFINE_INT32(r6v_distancia_render, 100, "R6V",
+                     "Render distance percentage (100, 85, 70, 55, 40) via reversed-Z far-depth cutoff")
+    .range(40, 100);
+REXCVAR_DEFINE_BOOL(r6v_sombras_mitad, false, "R6V",
+                    "Update 880x880 shadow map at half rate (every 2nd frame) to reduce CPU and GPU load");
+REXCVAR_DEFINE_BOOL(r6v_bloom, true, "R6V",
+                    "HDR bloom and yellow glare passes (options menu). false = disabled for cleaner image and less GPU load");
+#endif
+
+#if defined(__SWITCH__)
+extern "C" {
+bool RexSwitchSetCurrentThreadCore(int core);
+bool RexSwitchPinCurrentThreadToCore(int core);
+}
 #endif
 
 namespace r6v::gpu {
@@ -548,6 +562,9 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
   }
 
   int VblankLoop() {
+#if defined(__SWITCH__)
+    RexSwitchSetCurrentThreadCore(2);
+#endif
     rex::system::X_VIDEO_MODE mode;
     rex::kernel::xboxkrnl::VdQueryVideoMode(&mode);
     const double hz = std::max(1.0, double(float(mode.refresh_rate)));
@@ -572,6 +589,9 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
   }
 
   int RingLoop() {
+#if defined(__SWITCH__)
+    RexSwitchPinCurrentThreadToCore(1);
+#endif
     uint32_t read = 0;
     uint32_t generation = 0;
     while (active_.load(std::memory_order_acquire)) {
@@ -752,7 +772,7 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
 
   void PacketType3(Reader& data, uint32_t packet, uint32_t count, int depth) {
     const uint32_t opcode = (packet >> 8) & 0x7F;
-    const uint64_t eff_mask = (REXCVAR_GET(r6v_tiling_unico) && bin_mask_ == 1) ? 3ull : bin_mask_;
+    const uint64_t eff_mask = (tiling_unico_ && bin_mask_ == 1) ? 3ull : bin_mask_;
     if ((packet & 0x1) && (!(bin_select_ & eff_mask) || opcode == xenos::PM4_XE_SWAP)) {
 #if R6V_DEKO3D
       ++frame_.predicated_skipped;
@@ -774,6 +794,15 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       case xenos::PM4_XE_SWAP:
         RestaurarTileBr();
         tile0_expandido_ = false;
+        ++frame_index_;
+#if R6V_DEKO3D
+        tiling_unico_ = REXCVAR_GET(r6v_tiling_unico);
+        sombras_mitad_ = REXCVAR_GET(r6v_sombras_mitad);
+        distancia_render_ = REXCVAR_GET(r6v_distancia_render);
+        luz_volumetrica_ = REXCVAR_GET(r6v_luz_volumetrica);
+        grano_pelicula_ = REXCVAR_GET(r6v_grano_pelicula);
+        bloom_ = REXCVAR_GET(r6v_bloom);
+#endif
         FlushDeferredClears(false);
         if (destinos_ && !pending_queries_.empty()) {
           destinos_->EnviarOclusiones();
@@ -1084,7 +1113,27 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
           }
           RestaurarTileBr();
           auto copia = rex::x360::LeerRegistrosCopia(registers_.data());
-          if (REXCVAR_GET(r6v_tiling_unico) && tile0_expandido_) {
+          if (sombras_mitad_ && (frame_index_ & 1)) {
+            const uint32_t pitch = copia.rb_surface_info & 0x3FFF;
+            const uint32_t z_base = copia.rb_depth_info & 0xFFF;
+            const uint32_t src = copia.rb_copy_control & 0x7;
+            if (pitch == 880 && z_base == 0x5A0 && src == 4) {
+              break;  // Keep previous frame's 880x880 shadow map on odd frames
+            }
+          }
+          if (!bloom_) {
+            const uint32_t pitch = copia.rb_surface_info & 0x3FFF;
+            const uint32_t c0_base = copia.rb_color_info[0] & 0xFFF;
+            const uint32_t src = copia.rb_copy_control & 0x7;
+            if (pitch == 480 && c0_base == 0x5A0 && src == 0) {
+              rex::x360::RegistrosCopia clear_c = copia;
+              clear_c.rb_copy_control = 0u | (1u << 8) | (3u << 20);
+              clear_c.rb_color_clear = 0;
+              clear_c.rb_color_clear_lo = 0;
+              destinos_->Copiar(clear_c);
+            }
+          }
+          if (tiling_unico_ && tile0_expandido_) {
             const uint32_t pitch = copia.rb_surface_info & 0x3FFF;
             const uint32_t c0_base = copia.rb_color_info[0] & 0xFFF;
             const uint32_t src = copia.rb_copy_control & 0x7;
@@ -1278,7 +1327,21 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     // Depth only (RB_MODECONTROL 5): the GPU runs no pixel shader, so the VS is enough.
     const bool depth_only = (Register(g::XE_GPU_REG_RB_MODECONTROL) & 0x7) == 5;
     const uint32_t msaa = (Register(g::XE_GPU_REG_RB_SURFACE_INFO) >> 16) & 0x3;
-    if (REXCVAR_GET(r6v_tiling_unico) && tile0_expandido_ && !(msaa && REXCVAR_GET(r6v_msaa_cuarto_de_resolucion))) {
+    if (sombras_mitad_ && (frame_index_ & 1) && depth_only) {
+      const uint32_t pitch = Register(g::XE_GPU_REG_RB_SURFACE_INFO) & 0x3FFF;
+      const uint32_t z_base = Register(g::XE_GPU_REG_RB_DEPTH_INFO) & 0xFFF;
+      if (pitch == 880 && z_base == 0x5A0) {
+        return;
+      }
+    }
+    if (!bloom_ && !depth_only) {
+      const uint32_t pitch = Register(g::XE_GPU_REG_RB_SURFACE_INFO) & 0x3FFF;
+      const uint32_t c0_base = Register(g::XE_GPU_REG_RB_COLOR_INFO) & 0xFFF;
+      if (pitch == 480 && c0_base == 0x5A0) {
+        return;
+      }
+    }
+    if (tiling_unico_ && tile0_expandido_ && !(msaa && REXCVAR_GET(r6v_msaa_cuarto_de_resolucion))) {
       const uint32_t pitch = Register(g::XE_GPU_REG_RB_SURFACE_INFO) & 0x3FFF;
       const uint32_t c0_base = Register(g::XE_GPU_REG_RB_COLOR_INFO) & 0xFFF;
       const uint32_t mode = Register(g::XE_GPU_REG_RB_MODECONTROL) & 0x7;
@@ -1388,24 +1451,22 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       }
       if (hide_glow_) return;
     }
-    // Diagnostics (Report): formats and primitive types of what is sent.
-    const uint32_t mask = Register(rex::graphics::XE_GPU_REG_RB_COLOR_MASK);
-    static constexpr uint32_t kColorInfo[4] = {
-        rex::graphics::XE_GPU_REG_RB_COLOR_INFO, rex::graphics::XE_GPU_REG_RB_COLOR1_INFO,
-        rex::graphics::XE_GPU_REG_RB_COLOR2_INFO, rex::graphics::XE_GPU_REG_RB_COLOR3_INFO};
-    for (uint32_t i = 0; i < 4 && ps_ && !depth_only; ++i) {
-      if (((mask >> (i * 4)) & 0xF) && ((ps_->salidas >> i) & 0x1)) {
-        ++color_formats_[(Register(kColorInfo[i]) >> 16) & 0xF];
+    // Diagnostics (Report): formats and primitive types of what is sent (only when telemetry is enabled).
+    if (telemetry_) {
+      const uint32_t mask = Register(rex::graphics::XE_GPU_REG_RB_COLOR_MASK);
+      static constexpr uint32_t kColorInfo[4] = {
+          rex::graphics::XE_GPU_REG_RB_COLOR_INFO, rex::graphics::XE_GPU_REG_RB_COLOR1_INFO,
+          rex::graphics::XE_GPU_REG_RB_COLOR2_INFO, rex::graphics::XE_GPU_REG_RB_COLOR3_INFO};
+      for (uint32_t i = 0; i < 4 && ps_ && !depth_only; ++i) {
+        if (((mask >> (i * 4)) & 0xF) && ((ps_->salidas >> i) & 0x1)) {
+          ++color_formats_[(Register(kColorInfo[i]) >> 16) & 0xF];
+        }
       }
-    }
-    if (Register(rex::graphics::XE_GPU_REG_RB_DEPTHCONTROL) & 0x6) {  // Z test or Z write
-      ++depth_formats_[(Register(rex::graphics::XE_GPU_REG_RB_DEPTH_INFO) >> 16) & 0x1];
-    }
-    ++primitive_types_[Register(rex::graphics::XE_GPU_REG_VGT_DRAW_INITIATOR) & 0x1F];
-    {
-      // Indexed draws by index size and byte order (VGT_DMA_SIZE bits 30-31): 16-bit indices in k8in32 or k16in32
-      // were read unswapped by the SDK.
+      if (Register(rex::graphics::XE_GPU_REG_RB_DEPTHCONTROL) & 0x6) {  // Z test or Z write
+        ++depth_formats_[(Register(rex::graphics::XE_GPU_REG_RB_DEPTH_INFO) >> 16) & 0x1];
+      }
       const uint32_t init = Register(rex::graphics::XE_GPU_REG_VGT_DRAW_INITIATOR);
+      ++primitive_types_[init & 0x1F];
       if (((init >> 6) & 0x3) == 0) {  // source select: DMA (an index buffer)
         ++index_orders_[((init >> 11) & 0x1) * 4 + (Register(rex::graphics::XE_GPU_REG_VGT_DMA_SIZE) >> 30)];
       }
@@ -1432,12 +1493,12 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     request.generacion_encuadre = generacion_encuadre_;
     // The options menu (r6v_menu.cpp): the volumetric light shafts left out, the film grain's strength at 0.
     const uint8_t opcion = ps_ ? ClaseOpcion(ps_) : 0;
-    if (opcion == kOpcionLuzVolumetrica && !REXCVAR_GET(r6v_luz_volumetrica)) {
+    if (opcion == kOpcionLuzVolumetrica && !luz_volumetrica_) {
       ++skipped_by_mode_;
       return;
     }
     std::array<uint32_t, 4> grano{};
-    const bool sin_grano = opcion == kOpcionGrano && !REXCVAR_GET(r6v_grano_pelicula);
+    const bool sin_grano = opcion == kOpcionGrano && !grano_pelicula_;
     if (sin_grano) {
       std::memcpy(grano.data(), &registers_[kRegGrano], sizeof(grano));
       std::fill_n(&registers_[kRegGrano], 4, 0u);
@@ -1445,7 +1506,7 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     }
     // Single-pass de-tiling: expand Tile 0 (0..384) to full 0..720 and keep it active across consecutive Tile 0 draws.
     bool es_tile0 = false;
-    if (REXCVAR_GET(r6v_tiling_unico) && !(msaa && REXCVAR_GET(r6v_msaa_cuarto_de_resolucion))) {
+    if (tiling_unico_ && !(msaa && REXCVAR_GET(r6v_msaa_cuarto_de_resolucion))) {
       namespace g = rex::graphics;
       const uint32_t pitch = Register(g::XE_GPU_REG_RB_SURFACE_INFO) & 0x3FFF;
       const uint32_t c0_base = Register(g::XE_GPU_REG_RB_COLOR_INFO) & 0xFFF;
@@ -1695,9 +1756,21 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       c.rb_depth_info = (depth_info & ~uint32_t(0xFFF)) | (edram_base & 0xFFF);
       c.rb_copy_control = 4u | (1u << 9) | kNullCommand;
       if (solo_estencil) c.rb_copy_control |= rex::x360::kCopiaSoloEstencil;
-      c.rb_depth_clear = depth_value;
+      uint32_t dv = depth_value;
+      // Render Distance (r6v_distancia_render): raise the 1280x720 reversed-Z depth clear floor so distant geometry
+      // fails Early-Z in both the depth prepass and lit shading pass without affecting nearby objects, weapon, or HUD.
+      if (distancia_render_ < 100 && !solo_estencil && (edram_base & 0xFFF) == 0x000 &&
+          (base.rb_surface_info & 0x3FFF) == 1280 && (dv >> 8) == 0) {
+        uint32_t z24 = 0;
+        if (distancia_render_ <= 45) z24 = 0x024DD2u;       // ~40% (z >= 0.0090)
+        else if (distancia_render_ <= 60) z24 = 0x0126E9u;  // ~55% (z >= 0.0045)
+        else if (distancia_render_ <= 75) z24 = 0x008312u;  // ~70% (z >= 0.0020)
+        else z24 = 0x00346Du;                               // ~85% (z >= 0.0008)
+        dv = (z24 << 8) | (dv & 0xFFu);
+      }
+      c.rb_depth_clear = dv;
       emitir(c);
-      what += fmt::format(" z={:03X}->{:08X}", edram_base & 0xFFF, depth_value);
+      if (telemetry_) what += fmt::format(" z={:03X}->{:08X}", edram_base & 0xFFF, dv);
     };
     std::string what;
     const uint32_t c0_base = base.rb_color_info[0] & 0xFFF;
@@ -2316,6 +2389,13 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
   bool tile_br_activo_ = false;
   uint32_t tile_br_guardado_ = 0;
   uint32_t tile_full_rect_ = 0;
+  uint64_t frame_index_ = 0;
+  bool tiling_unico_ = false;
+  bool sombras_mitad_ = false;
+  int32_t distancia_render_ = 100;
+  bool luz_volumetrica_ = true;
+  bool grano_pelicula_ = true;
+  bool bloom_ = true;
 
   std::atomic<uint32_t> callback_{0};
   std::atomic<uint32_t> callback_data_{0};

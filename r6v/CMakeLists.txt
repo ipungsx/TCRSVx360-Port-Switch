@@ -44,7 +44,10 @@ target_include_directories(r6v PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../shaders
     ${REXSDK_DIR}/thirdparty/xxHash)
 
-set(R6V_VERSION "0.1.2")
+set(R6V_VERSION "0.1.3")
+if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch" OR NINTENDO_SWITCH OR DEFINED DEVKITPRO)
+    target_compile_options(r6v PRIVATE -fno-math-errno -fno-trapping-math)
+endif()
 execute_process(COMMAND git rev-parse --short=10 HEAD WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
                 OUTPUT_VARIABLE R6V_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 if(NOT R6V_COMMIT)

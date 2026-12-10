@@ -1,0 +1,13 @@
+diff --git a/src/ui/deko3d/presentador.cpp b/src/ui/deko3d/presentador.cpp
+index 0138e6a..9798033 100644
+--- a/src/ui/deko3d/presentador.cpp
++++ b/src/ui/deko3d/presentador.cpp
+@@ -192,7 +192,7 @@ void RasterizarContador(const char* texto, uint8_t* destino) {
+ // ---- The overlay (rex/ui/superposicion.h): a game's options menu, a few lines in the same dot font
+ 
+ constexpr uint32_t kMenuColumnas = 54;  // condemned-nx sdk-patches/0024: room for a graphics options menu
+-constexpr uint32_t kMenuFilas = 16;
++constexpr uint32_t kMenuFilas = 20;
+ constexpr uint32_t kMenuAncho = (kMenuColumnas + 2) * 6;  // a character of margin each side
+ constexpr uint32_t kMenuAlto = (kMenuFilas + 1) * 9;      // half a line of margin above and below
+ 
