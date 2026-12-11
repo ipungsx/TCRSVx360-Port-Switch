@@ -116,6 +116,7 @@ REXCVAR_DECLARE(bool, nfsmw_nativo_frontal_perezoso);
 REXCVAR_DECLARE(bool, nfsmw_dk_borrar_area_util);
 REXCVAR_DECLARE(bool, nfsmw_dk_borrado_color_aplazado);
 REXCVAR_DECLARE(bool, nfsmw_dk_borrado_z_aplazado);
+REXCVAR_DECLARE(int32_t, nfsmw_nativo_leer_resueltas_texels);
 
 // Automatic data collection while the renderer is being brought up: nothing to press on the console.
 REXCVAR_DEFINE_BOOL(r6v_oclusion_real, false, "R6V",
@@ -312,6 +313,8 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
     REXCVAR_SET(nfsmw_dk_sombras_sesgo_pitch, 16384);
     // Larger persistent geometry cache: Mission 1 streets fill the default 64 MB.
     REXCVAR_SET(nfsmw_dk_geometria_mb, 96);
+    // Disable unused GPU-to-CPU resolved texture readbacks (eliminates 8x8 refraction stalls and transfer barriers).
+    REXCVAR_SET(nfsmw_nativo_leer_resueltas_texels, 0);
     // Telemetry (automatic captures, frame dumps, per-draw traces of light frames, CPU stack sampling) only with
     // telemetria.flag next to the NRO: it costs frames (the stack sampler stops every thread each millisecond).
     {

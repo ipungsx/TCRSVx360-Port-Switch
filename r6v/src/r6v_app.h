@@ -31,7 +31,7 @@
 #endif
 
 // Handheld GPU clock through Horizon's own performance profiles (not an overclock).
-REXCVAR_DEFINE_INT32(r6v_gpu_portatil_mhz, 460, "R6V",
+REXCVAR_DEFINE_INT32(r6v_gpu_portatil_mhz, 0, "R6V",
                      "GPU in handheld mode through Horizon's performance profiles: 460 or 384 MHz; 0 = leave it "
                      "(307.2 MHz stock)")
     .range(0, 460);
@@ -105,6 +105,20 @@ class R6vApp : public rex::ReXApp {
   void OnPreLaunchModule() override {
     r6v::cpu::Configurar();
     r6v::menu::Instalar();
+#if R6V_DEKO3D
+    // Single-tile 1x rendering mode: switch Ubisoft's active tiling mode pointer (0x8363EE4C) from Entry 1
+    // (0x8363E204: 1280x720 2xMSAA Horizontal Split, 2 tiles) to built-in Entry 0 (0x8363DFF8: 1280x720 No MSAA,
+    // 1 tile). deko3d already renders at 1x, so visuals stay identical while UE3 CPU + GPU ring work drop in half.
+    if (auto* mem = runtime() ? runtime()->memory() : nullptr) {
+      constexpr uint32_t kTilingPtrAddr = 0x8363EE4Cu;
+      constexpr uint32_t kEntry1Be = 0x04E26383u;  // 0x8363E204 big-endian
+      constexpr uint32_t kEntry0Be = 0xF8DF6383u;  // 0x8363DFF8 big-endian
+      if (auto* slot = mem->TranslateVirtual<uint32_t*>(kTilingPtrAddr); slot && *slot == kEntry1Be) {
+        *slot = kEntry0Be;
+        REXLOG_INFO("r6v: tiling mode 0x8363EE4C switched to Entry 0 (1280x720 No MSAA, 1 tile)");
+      }
+    }
+#endif
 #if defined(__SWITCH__)
     if (const int32_t mhz = REXCVAR_GET(r6v_gpu_portatil_mhz); mhz > 0) {
       RexSwitchApmPedirGpuMhz(mhz);

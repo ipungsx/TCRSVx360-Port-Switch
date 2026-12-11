@@ -1,0 +1,317 @@
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index 128fb9c..2b39305 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -145,6 +145,7 @@ struct EntradaVerticesDk {
+   };
+   std::vector<Manual> manuales;
+   std::vector<uint32_t> ranuras_manuales;  // storage buffer b reads vertex fetch constant ranuras_manuales[b]
++  std::array<uint32_t, 64> descriptores_manuales{};  // precomputed UBO 3 payload for dsVfetch
+ };
+ 
+ class RenderDk final : public DestinosNativos {
+@@ -796,8 +797,18 @@ class RenderDk final : public DestinosNativos {
+   uint64_t compartidas_trabajo_ = UINT64_MAX;
+   float pase_escala_ = 1.0f;
+   float escala_resolucion_ = 1.0f;
+-  uint32_t EscalarPx(uint32_t v) const {
+-    return escala_resolucion_ < 1.0f ? std::max<uint32_t>(1u, uint32_t(v * escala_resolucion_ + 0.5f)) : v;
++  float escala_sombras_ = 1.0f;
++  static uint32_t EscalarTam(uint32_t v, float s) {
++    return s < 1.0f ? std::max<uint32_t>(1u, uint32_t(v * s + 0.5f)) : v;
++  }
++  static uint32_t EscalarCoord(uint32_t v, float s) {
++    return s < 1.0f ? uint32_t(v * s + 0.5f) : v;
++  }
++  uint32_t EscalarPx(uint32_t v) const { return EscalarTam(v, escala_resolucion_); }
++  float EscalaParaPitch(uint32_t pitch) const {
++    if (pitch == 1280) return escala_resolucion_;
++    if (pitch == 880) return escala_sombras_;
++    return 1.0f;
+   }
+ 
+   // Output: the guest output pass and the game's gamma ramp
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index ebbf228..563e873 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -45,8 +45,11 @@ REXCVAR_DEFINE_BOOL(nfsmw_nativo_rampa_gamma, true, "NFSMW",
+                     "de la Xbox 360 (sin ella, los medios tonos y las sombras salen mas oscuros). false: la imagen tal "
+                     "cual, como antes de la build 137")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+-REXCVAR_DEFINE_INT32(nfsmw_dk_escala_resolucion, 1000, "NFSMW",
+-                     "Escala interna de la escena en por mil (1000=720p, 875=630p, 750=540p, 625=450p, 500=360p)")
++REXCVAR_DEFINE_INT32(nfsmw_dk_escala_resolucion, 750, "NFSMW",
++                     "Escala interna de la escena en por mil (1000=720p, 875=630p, 750=540p, 700=504p, 625=450p, 500=360p)")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_INT32(nfsmw_dk_escala_sombras, 750, "NFSMW",
++                     "Escala del atlas de sombras 880x880 en por mil (500=440 Low, 750=660 Medium, 1000=880 High)")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ // The same as the Vulkan build's (nfsmw_nativo_destinos.cpp).
+ REXCVAR_DEFINE_INT32(nfsmw_nativo_leer_resueltas_texels, 4096, "NFSMW",
+@@ -561,13 +564,22 @@ RenderDk::RenderDk(deko::ProveedorDeko3d& proveedor, rex::memory::Memory* memori
+   {
+     const int32_t pm = REXCVAR_GET(nfsmw_dk_escala_resolucion);
+     if (pm <= 562) escala_resolucion_ = 0.5f;
+-    else if (pm <= 687) escala_resolucion_ = 0.625f;
++    else if (pm <= 662) escala_resolucion_ = 0.625f;
++    else if (pm <= 725) escala_resolucion_ = 0.7f;
+     else if (pm <= 812) escala_resolucion_ = 0.75f;
+     else if (pm <= 937) escala_resolucion_ = 0.875f;
+     else escala_resolucion_ = 1.0f;
+     if (escala_resolucion_ < 1.0f) {
+       REXLOG_INFO("[deko3d] escala interna de escena: {:.1f}% ({}x{})", escala_resolucion_ * 100.0f,
+-                  EscalarPx(1280), EscalarPx(720));
++                  EscalarTam(1280, escala_resolucion_), EscalarTam(720, escala_resolucion_));
++    }
++    const int32_t sm = REXCVAR_GET(nfsmw_dk_escala_sombras);
++    if (sm <= 625) escala_sombras_ = 0.5f;
++    else if (sm <= 875) escala_sombras_ = 0.75f;
++    else escala_sombras_ = 1.0f;
++    if (escala_sombras_ < 1.0f) {
++      REXLOG_INFO("[deko3d] escala atlas de sombras: {:.0f}% ({}x{})", escala_sombras_ * 100.0f,
++                  EscalarTam(880, escala_sombras_), EscalarTam(880, escala_sombras_));
+     }
+   }
+   for (uint32_t i = 0; i < 256; ++i) {
+@@ -1053,9 +1065,9 @@ ImagenDk* RenderDk::DestinoColor(uint32_t base, uint32_t formato, uint32_t pitch
+   }
+   // The height from the pitch, as the Vulkan path (nfsmw_nativo_destinos.cpp, ObtenerDestino explains why).
+   const uint32_t alto_guest = std::min(kAltoMaximoDestino, std::max<uint32_t>(720, (pitch + 15) & ~15u));
+-  const bool escalado = pitch == 1280 && escala_resolucion_ < 1.0f;
+-  const uint32_t ancho = escalado ? EscalarPx(pitch) : pitch;
+-  const uint32_t alto = escalado ? EscalarPx(alto_guest) : alto_guest;
++  const float escala_c = EscalaParaPitch(pitch);
++  const uint32_t ancho = escala_c < 1.0f ? EscalarTam(pitch, escala_c) : pitch;
++  const uint32_t alto = escala_c < 1.0f ? EscalarTam(alto_guest, escala_c) : alto_guest;
+   ImagenDk imagen;
+   DkImageFormat formato_host = DkImageFormat_RGBA8_Unorm;
+   if (!FormatoDestinoColorDk(formato, formato_host)) {
+@@ -1086,9 +1098,9 @@ ImagenDk* RenderDk::DestinoProfundidad(uint32_t base, uint32_t formato, uint32_t
+     return &it->second;
+   }
+   const uint32_t alto_guest = std::min(kAltoMaximoDestino, std::max<uint32_t>(720, (pitch + 15) & ~15u));
+-  const bool escalado = pitch == 1280 && escala_resolucion_ < 1.0f;
+-  const uint32_t ancho = escalado ? EscalarPx(pitch) : pitch;
+-  const uint32_t alto = escalado ? EscalarPx(alto_guest) : alto_guest;
++  const float escala_z = EscalaParaPitch(pitch);
++  const uint32_t ancho = escala_z < 1.0f ? EscalarTam(pitch, escala_z) : pitch;
++  const uint32_t alto = escala_z < 1.0f ? EscalarTam(alto_guest, escala_z) : alto_guest;
+   ImagenDk imagen;
+   // Both guest depth formats (24-bit fixed and float) as D24S8, as the Vulkan path does on the console. No
+   // compression: untested on deko3d, and copies broke it on nouveau (HowToDeko3d.md, section 5.10).
+@@ -1346,6 +1358,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+   if (!Rectangulo(reg, pitch, x0, y0, x1, y1)) {
+     return false;
+   }
++  const int32_t gx0 = x0, gy0 = y0, gx1 = x1, gy1 = y1;
+   ImagenDk* destino_render = DestinoColor(info_color & 0xFFF, formato_color, pitch);
+   if (!destino_render) {
+     return false;
+@@ -1422,16 +1435,16 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+       base_resuelta = base & 0x1FFFFFFF;
+       const uint32_t ancho_resolve = uint32_t(x1 - x0);
+       const uint32_t ancho_textura = AnchoResuelta(base & 0x1FFFFFFF, x0, ancho_resolve, pitch_destino, alto_textura);
+-      const bool escalado = pitch == 1280 && pitch_destino == 1280 && escala_resolucion_ < 1.0f;
+-      const uint32_t tex_w = escalado ? EscalarPx(ancho_textura) : ancho_textura;
+-      const uint32_t tex_h = escalado ? EscalarPx(alto_textura) : alto_textura;
+-      if (escalado) {
+-        x0 = int32_t(EscalarPx(uint32_t(std::max(x0, 0))));
+-        y0 = int32_t(EscalarPx(uint32_t(std::max(y0, 0))));
+-        x1 = int32_t(EscalarPx(uint32_t(std::max(x1, 0))));
+-        y1 = int32_t(EscalarPx(uint32_t(std::max(y1, 0))));
+-        dx = EscalarPx(dx);
+-        dy = EscalarPx(dy);
++      const float escala_r = (pitch == 1280 && pitch_destino == 1280) ? escala_resolucion_ : 1.0f;
++      const uint32_t tex_w = escala_r < 1.0f ? EscalarTam(ancho_textura, escala_r) : ancho_textura;
++      const uint32_t tex_h = escala_r < 1.0f ? EscalarTam(alto_textura, escala_r) : alto_textura;
++      if (escala_r < 1.0f) {
++        x0 = int32_t(EscalarCoord(uint32_t(std::max(x0, 0)), escala_r));
++        y0 = int32_t(EscalarCoord(uint32_t(std::max(y0, 0)), escala_r));
++        x1 = int32_t(EscalarCoord(uint32_t(std::max(x1, 0)), escala_r));
++        y1 = int32_t(EscalarCoord(uint32_t(std::max(y1, 0)), escala_r));
++        dx = EscalarCoord(dx, escala_r);
++        dy = EscalarCoord(dy, escala_r);
+       }
+       resuelta = ObtenerResuelta(base & 0x1FFFFFFF, tex_w, tex_h, formato_destino,
+                                  (info_destino >> 24) & 0x1, false);
+@@ -1538,16 +1551,23 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+       borrar_color = false;
+     }
+   }
+-  if (borrar_color && RectanguloParcial(*destino_render, x0, y0, x1, y1)) {
+-    // Only the copy's rectangle (Direct3D's clear with its own box): the rest of the target keeps what it has.
+-    const uint64_t valor = uint64_t(reg.rb_color_clear) | (uint64_t(reg.rb_color_clear_lo) << 32);
+-    float color[4];
+-    for (uint32_t j = 0; j < 4; ++j) {
+-      color[j] = float((valor >> (j * 8)) & 0xFF) * (1.0f / 255.0f);
++  if (borrar_color) {
++    const float esc_b = EscalaParaPitch(pitch);
++    const int32_t bx0 = esc_b < 1.0f ? int32_t(EscalarCoord(uint32_t(std::max(gx0, 0)), esc_b)) : gx0;
++    const int32_t by0 = esc_b < 1.0f ? int32_t(EscalarCoord(uint32_t(std::max(gy0, 0)), esc_b)) : gy0;
++    const int32_t bx1 = esc_b < 1.0f ? int32_t(EscalarCoord(uint32_t(std::max(gx1, 0)), esc_b)) : gx1;
++    const int32_t by1 = esc_b < 1.0f ? int32_t(EscalarCoord(uint32_t(std::max(gy1, 0)), esc_b)) : gy1;
++    if (RectanguloParcial(*destino_render, bx0, by0, bx1, by1)) {
++      // Only the copy's rectangle (Direct3D's clear with its own box): the rest of the target keeps what it has.
++      const uint64_t valor = uint64_t(reg.rb_color_clear) | (uint64_t(reg.rb_color_clear_lo) << 32);
++      float color[4];
++      for (uint32_t j = 0; j < 4; ++j) {
++        color[j] = float((valor >> (j * 8)) & 0xFF) * (1.0f / 255.0f);
++      }
++      BorrarRectangulo(*destino_render, bx0, by0, bx1, by1, color, 0.0f, 0);
++      ++borrados_;
++      borrar_color = false;
+     }
+-    BorrarRectangulo(*destino_render, x0, y0, x1, y1, color, 0.0f, 0);
+-    ++borrados_;
+-    borrar_color = false;
+   }
+   if (borrar_color) {
+     const uint64_t valor = uint64_t(reg.rb_color_clear) | (uint64_t(reg.rb_color_clear_lo) << 32);
+@@ -1585,13 +1605,21 @@ void RenderDk::BorrarProfundidad(const RegistrosCopia& reg, uint32_t pitch) {
+   }
+   SombraMinimoAntesDeBorrar(*profundidad);
+   const bool solo_estencil = (reg.rb_copy_control & kCopiaSoloEstencil) != 0;
+-  if (int32_t x0, y0, x1, y1; Rectangulo(reg, pitch, x0, y0, x1, y1) &&
+-                              (solo_estencil || RectanguloParcial(*profundidad, x0, y0, x1, y1))) {
+-    // Only the copy's rectangle, as for color (Copiar); a stencil-only clear that way too, whatever its size.
+-    BorrarRectangulo(*profundidad, x0, y0, x1, y1, nullptr, float(reg.rb_depth_clear >> 8) / 16777215.0f,
+-                     uint8_t(reg.rb_depth_clear & 0xFF), solo_estencil);
+-    ++borrados_profundidad_;
+-    return;
++  if (int32_t x0, y0, x1, y1; Rectangulo(reg, pitch, x0, y0, x1, y1)) {
++    const float esc = EscalaParaPitch(pitch);
++    if (esc < 1.0f) {
++      x0 = int32_t(EscalarCoord(uint32_t(std::max(x0, 0)), esc));
++      y0 = int32_t(EscalarCoord(uint32_t(std::max(y0, 0)), esc));
++      x1 = int32_t(EscalarCoord(uint32_t(std::max(x1, 0)), esc));
++      y1 = int32_t(EscalarCoord(uint32_t(std::max(y1, 0)), esc));
++    }
++    if (solo_estencil || RectanguloParcial(*profundidad, x0, y0, x1, y1)) {
++      // Only the copy's rectangle, as for color (Copiar); a stencil-only clear that way too, whatever its size.
++      BorrarRectangulo(*profundidad, x0, y0, x1, y1, nullptr, float(reg.rb_depth_clear >> 8) / 16777215.0f,
++                       uint8_t(reg.rb_depth_clear & 0xFF), solo_estencil);
++      ++borrados_profundidad_;
++      return;
++    }
+   }
+   profundidad->contenido_invalido = false;  // cleared: what a swap took away is no longer needed
+   const bool saltar_repetidos = REXCVAR_GET(nfsmw_nativo_saltar_borrados_repetidos);  // read each time: the game can switch it (ds2 safe mode)
+@@ -1857,16 +1885,19 @@ void RenderDk::CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool
+   // Its width as for color (the pitch is padded to 32 texels; see Copiar).
+   const uint32_t ancho_resolve = uint32_t(x1 - x0);
+   const uint32_t ancho_textura = AnchoResuelta(base, x0, ancho_resolve, pitch_destino, alto_destino);
+-  const bool escalado = pitch == 1280 && pitch_destino == 1280 && escala_resolucion_ < 1.0f;
+-  const uint32_t tex_w = escalado ? EscalarPx(ancho_textura) : ancho_textura;
+-  const uint32_t tex_h = escalado ? EscalarPx(alto_destino) : alto_destino;
+-  if (escalado) {
+-    x0 = int32_t(EscalarPx(uint32_t(std::max(x0, 0))));
+-    y0 = int32_t(EscalarPx(uint32_t(std::max(y0, 0))));
+-    x1 = int32_t(EscalarPx(uint32_t(std::max(x1, 0))));
+-    y1 = int32_t(EscalarPx(uint32_t(std::max(y1, 0))));
+-    dx = EscalarPx(dx);
+-    dy = EscalarPx(dy);
++  const float escala_z =
++      (pitch == 1280 && pitch_destino == 1280) ? escala_resolucion_
++      : (pitch == 880 && (pitch_destino == 880 || pitch_destino == 896)) ? escala_sombras_
++                                                                         : 1.0f;
++  const uint32_t tex_w = escala_z < 1.0f ? EscalarTam(ancho_textura, escala_z) : ancho_textura;
++  const uint32_t tex_h = escala_z < 1.0f ? EscalarTam(alto_destino, escala_z) : alto_destino;
++  if (escala_z < 1.0f) {
++    x0 = int32_t(EscalarCoord(uint32_t(std::max(x0, 0)), escala_z));
++    y0 = int32_t(EscalarCoord(uint32_t(std::max(y0, 0)), escala_z));
++    x1 = int32_t(EscalarCoord(uint32_t(std::max(x1, 0)), escala_z));
++    y1 = int32_t(EscalarCoord(uint32_t(std::max(y1, 0)), escala_z));
++    dx = EscalarCoord(dx, escala_z);
++    dy = EscalarCoord(dy, escala_z);
+   }
+   Resuelta* resuelta = ObtenerResuelta(base, tex_w, tex_h, formato_textura, false, true);
+   if (!resuelta) {
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index a6f1a17..1e2bafd 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -593,6 +593,18 @@ bool RenderDk::CalcularEntrada(const PeticionDibujo& p, EntradaVerticesDk& entra
+     }
+     entrada.estado_bufers[b] = {entrada.enlaces[b].zancada, 0};
+   }
++  entrada.descriptores_manuales.fill(0);
++  for (const EntradaVerticesDk::Manual& m : entrada.manuales) {
++    if (m.k >= 16) continue;
++    uint32_t b = 0;
++    while (b < entrada.ranuras_manuales.size() && entrada.ranuras_manuales[b] != m.ranura) ++b;
++    if (b >= entrada.ranuras_manuales.size()) continue;
++    entrada.descriptores_manuales[m.k * 4 + 0] =
++        b | (m.formato << 8) | (uint32_t(m.con_signo) << 16) | (uint32_t(m.entero) << 17);
++    entrada.descriptores_manuales[m.k * 4 + 1] = m.offset;
++    entrada.descriptores_manuales[m.k * 4 + 2] = m.zancada;
++    entrada.descriptores_manuales[m.k * 4 + 3] = m.remapeo;
++  }
+   return true;
+ }
+ 
+@@ -776,7 +788,7 @@ bool RenderDk::EmpezarPase(const uint64_t claves[5], uint32_t pitch) {
+   g_.pase_alto = alto;
+   ++serie_imagenes_;  // a new pass: the framing cache keys on it
+   g_.pase_serie = serie_imagenes_;
+-  pase_escala_ = (pitch == 1280) ? escala_resolucion_ : 1.0f;
++  pase_escala_ = EscalaParaPitch(pitch);
+   return true;
+ }
+ 
+@@ -1882,33 +1894,38 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+           direccion + bytes > kMemoriaFisica) {
+         return Rechazar(27, "bufer de vertices leido por el shader invalido o demasiado grande");
+       }
++      const uint8_t* datos = memoria_->TranslatePhysical(uint32_t(direccion));
++      const auto orden = static_cast<xenos::Endian>(d1 & 0x3);
++      if (geometria_.activo()) {
++        const deko::AlmacenGeometria::Resultado en_almacen = geometria_.Buscar(
++            datos, bytes, uint64_t(orden), bytes, [&](uint8_t* destino, uint32_t&, uint32_t&) {
++              CopiarVertices(TrabajoCopia{datos, destino, bytes / 4, orden});
++            });
++        if (en_almacen.gpu) {
++          geometria_.Usar(en_almacen.entrada, trabajo_);
++          dkCmdBufBindStorageBuffer(cmd, DkStage_Vertex, uint32_t(b), en_almacen.gpu, bytes);
++          continue;
++        }
++      }
++      const uint64_t dir_host = uint64_t(reinterpret_cast<uintptr_t>(datos));
++      uint64_t ya = 0;
++      if (dedupe_.Buscar(dir_host, bytes, uint32_t(orden), ya)) {
++        dkCmdBufBindStorageBuffer(cmd, DkStage_Vertex, uint32_t(b), DkGpuAddr(ya), bytes);
++        continue;
++      }
+       const deko::Subida s = nucleo_.Reservar(bytes, 16);
+       if (!s) {
+         return Rechazar(13, "sin sitio en el anillo de subida");
+       }
+-      CopiarVertices(TrabajoCopia{memoria_->TranslatePhysical(uint32_t(direccion)), s.cpu, bytes / 4,
+-                                  static_cast<xenos::Endian>(d1 & 0x3)});
++      CopiarVertices(TrabajoCopia{datos, s.cpu, bytes / 4, orden});
++      dedupe_.Anotar(dir_host, bytes, uint32_t(orden), uint64_t(s.gpu));
+       dkCmdBufBindStorageBuffer(cmd, DkStage_Vertex, uint32_t(b), s.gpu, bytes);
+     }
+     const deko::Subida descriptores = nucleo_.Reservar(256, DK_UNIFORM_BUF_ALIGNMENT);
+     if (!descriptores) {
+       return Rechazar(13, "sin sitio en el anillo de subida");
+     }
+-    std::array<uint32_t, 64> v{};
+-    for (const EntradaVerticesDk::Manual& m : entrada->manuales) {
+-      if (m.k >= 16) {
+-        continue;
+-      }
+-      uint32_t b = 0;
+-      while (entrada->ranuras_manuales[b] != m.ranura) {
+-        ++b;
+-      }
+-      v[m.k * 4 + 0] = b | (m.formato << 8) | (uint32_t(m.con_signo) << 16) | (uint32_t(m.entero) << 17);
+-      v[m.k * 4 + 1] = m.offset;
+-      v[m.k * 4 + 2] = m.zancada;
+-      v[m.k * 4 + 3] = m.remapeo;
+-    }
+-    std::memcpy(descriptores.cpu, v.data(), sizeof(v));
++    std::memcpy(descriptores.cpu, entrada->descriptores_manuales.data(), sizeof(entrada->descriptores_manuales));
+     dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 3, descriptores.gpu, 256);
+   }
+   cortar_etapa(3);

@@ -28,8 +28,8 @@
 #endif
 
 REXCVAR_DEFINE_BOOL(r6v_fxaa, false, "R6V", "FXAA in the output pass (options menu)");
-REXCVAR_DEFINE_BOOL(r6v_fsr1, false, "R6V", "AMD FSR 1.0 upscaling + RCAS sharpening in the output pass (options menu)");
-REXCVAR_DEFINE_INT32(r6v_fsr1_nitidez, 75, "R6V", "FSR 1.0 RCAS sharpness 0..100 (options menu)").range(0, 100);
+REXCVAR_DEFINE_BOOL(r6v_fsr1, true, "R6V", "AMD FSR 1.0 upscaling + RCAS sharpening in the output pass (options menu)");
+REXCVAR_DEFINE_INT32(r6v_fsr1_nitidez, 50, "R6V", "FSR 1.0 RCAS sharpness 0..100 (options menu)").range(0, 100);
 REXCVAR_DEFINE_BOOL(r6v_grano_pelicula, true, "R6V", "The film grain of the composite pass (options menu)");
 REXCVAR_DEFINE_BOOL(r6v_luz_volumetrica, true, "R6V",
                     "The volumetric light shafts (options menu). false = not drawn, a little less GPU");
@@ -41,6 +41,7 @@ REXCVAR_DECLARE(int32_t, r6v_gpu_portatil_mhz);        // r6v_app.h
 #if R6V_DEKO3D
 REXCVAR_DECLARE(int32_t, nfsmw_nativo_anisotropico);   // sdk/src/x360/deko/texturas.cpp
 REXCVAR_DECLARE(int32_t, nfsmw_dk_escala_resolucion);  // sdk/src/x360/deko/destinos.cpp
+REXCVAR_DECLARE(int32_t, nfsmw_dk_escala_sombras);     // sdk/src/x360/deko/destinos.cpp
 REXCVAR_DECLARE(bool, r6v_tiling_unico);               // r6v_gpu.cpp
 REXCVAR_DECLARE(bool, r6v_oclusion_real);              // r6v_gpu.cpp
 REXCVAR_DECLARE(int32_t, r6v_distancia_render);        // r6v_gpu.cpp
@@ -94,12 +95,12 @@ std::vector<Fila>& Filas() {
     // The handheld GPU clock through Horizon's own profiles (not an overclock). Docked is always 768 MHz.
 #if R6V_DEKO3D
     f.push_back({"RESOLUTION", "nfsmw_dk_escala_resolucion",
-                 {"100% 720P", "87% 630P", "75% 540P", "62% 450P", "50% 360P"},
-                 {"1000", "875", "750", "625", "500"},
-                 [] { return Cercano({1000, 875, 750, 625, 500}, REXCVAR_GET(nfsmw_dk_escala_resolucion)); },
+                 {"100% 720P", "87% 630P", "75% 540P", "70% 504P", "62% 450P", "50% 360P"},
+                 {"1000", "875", "750", "700", "625", "500"},
+                 [] { return Cercano({1000, 875, 750, 700, 625, 500}, REXCVAR_GET(nfsmw_dk_escala_resolucion)); },
                  [](size_t i) {
                    rex::cvar::SetFlagByName("nfsmw_dk_escala_resolucion",
-                                            std::array{"1000", "875", "750", "625", "500"}[i]);
+                                            std::array{"1000", "875", "750", "700", "625", "500"}[i]);
                  },
                  true});
     f.push_back({"FSR 1.0 UPSCALING", "r6v_fsr1", {"OFF", "ON"}, {"false", "true"},
@@ -144,12 +145,16 @@ std::vector<Fila>& Filas() {
                    REXCVAR_SET(r6v_distancia_render, kDist[i]);
                  },
                  false});
+    f.push_back({"SHADOW QUALITY", "nfsmw_dk_escala_sombras", {"LOW 440", "MED 660", "HIGH 880"},
+                 {"500", "750", "1000"},
+                 [] { return Cercano({500, 750, 1000}, REXCVAR_GET(nfsmw_dk_escala_sombras)); },
+                 [](size_t i) {
+                   rex::cvar::SetFlagByName("nfsmw_dk_escala_sombras", std::array{"500", "750", "1000"}[i]);
+                 },
+                 true});
     f.push_back({"HALF-RATE SHADOWS", "r6v_sombras_mitad", {"OFF", "ON"}, {"false", "true"},
                  [] { return size_t(REXCVAR_GET(r6v_sombras_mitad)); },
                  [](size_t i) { REXCVAR_SET(r6v_sombras_mitad, i == 1); }, false});
-    f.push_back({"SINGLE-PASS TILING", "r6v_tiling_unico", {"OFF", "ON"}, {"false", "true"},
-                 [] { return size_t(REXCVAR_GET(r6v_tiling_unico)); },
-                 [](size_t i) { REXCVAR_SET(r6v_tiling_unico, i == 1); }, false});
     f.push_back({"OCCLUSION CULLING", "r6v_oclusion_real", {"OFF", "ON"}, {"false", "true"},
                  [] { return size_t(REXCVAR_GET(r6v_oclusion_real)); },
                  [](size_t i) { REXCVAR_SET(r6v_oclusion_real, i == 1); }, false});
