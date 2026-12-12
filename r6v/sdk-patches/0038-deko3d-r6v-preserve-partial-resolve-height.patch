@@ -1,0 +1,95 @@
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index 563e873..9570573 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -1398,7 +1398,17 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+       // texture, at that tile's position: the second half went into an image of its own and the front buffer showed
+       // the first half stretched over the screen.
+       uint32_t alto_textura = alto_destino;
++      const float escala_r = (pitch == 1280 && pitch_destino == 1280) ? escala_resolucion_ : 1.0f;
+       if (!capa) {
++        const uint32_t b = base & 0x1FFFFFFF;
++        if (const auto it = resueltas_.find(b); it != resueltas_.end() &&
++            it->second.formato_guest == formato_destino) {
++          const uint32_t rw = it->second.ancho_guest ? it->second.ancho_guest : it->second.imagen.ancho;
++          const uint32_t rh = it->second.alto_guest ? it->second.alto_guest : it->second.imagen.alto;
++          if (rw == pitch_destino && rh >= alto_destino && dy + uint32_t(y1 - y0) <= rh) {
++            alto_textura = rh;
++          }
++        }
+         uint32_t bpp = 0;
+         switch (formato_destino) {
+           // Bytes per texel in guest memory, for the formats FormatoResueltaDk takes.
+@@ -1407,7 +1417,6 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+           case 32: case 37: bpp = 8; break;                                           // 16_16_16_16_FLOAT, 32_32_FLOAT
+           default: break;
+         }
+-        const uint32_t b = base & 0x1FFFFFFF;
+         if (bpp && pitch_destino >= 32 && !(pitch_destino & 31) && !resueltas_.count(b)) {
+           const uint32_t bytes_tile = 32 * 32 * bpp, por_fila = pitch_destino / 32;
+           for (const auto& [tb, r] : resueltas_) {
+@@ -1431,11 +1440,18 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+             break;
+           }
+         }
++        if (y0 > 0) {
++          const uint32_t alto_render_guest =
++              escala_r < 1.0f ? uint32_t(std::lround(float(destino_render->alto) / escala_r))
++                              : destino_render->alto;
++          if (alto_textura < uint32_t(y1) || uint32_t(y0) + alto_textura == alto_render_guest) {
++            alto_textura = uint32_t(y0) + alto_textura;
++          }
++        }
+       }
+       base_resuelta = base & 0x1FFFFFFF;
+       const uint32_t ancho_resolve = uint32_t(x1 - x0);
+       const uint32_t ancho_textura = AnchoResuelta(base & 0x1FFFFFFF, x0, ancho_resolve, pitch_destino, alto_textura);
+-      const float escala_r = (pitch == 1280 && pitch_destino == 1280) ? escala_resolucion_ : 1.0f;
+       const uint32_t tex_w = escala_r < 1.0f ? EscalarTam(ancho_textura, escala_r) : ancho_textura;
+       const uint32_t tex_h = escala_r < 1.0f ? EscalarTam(alto_textura, escala_r) : alto_textura;
+       if (escala_r < 1.0f) {
+@@ -1882,15 +1898,31 @@ void RenderDk::CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool
+   uint32_t dx = uint32_t(x0);
+   uint32_t dy = uint32_t(y0);
+   const uint32_t formato_textura = ((info >> 16) & 0x1) ? 23 : 22;  // k_24_8_FLOAT : k_24_8
+-  // Its width as for color (the pitch is padded to 32 texels; see Copiar).
+-  const uint32_t ancho_resolve = uint32_t(x1 - x0);
+-  const uint32_t ancho_textura = AnchoResuelta(base, x0, ancho_resolve, pitch_destino, alto_destino);
++  uint32_t alto_textura = alto_destino;
++  if (const auto it = resueltas_.find(base); it != resueltas_.end() &&
++      it->second.formato_guest == formato_textura) {
++    const uint32_t rw = it->second.ancho_guest ? it->second.ancho_guest : it->second.imagen.ancho;
++    const uint32_t rh = it->second.alto_guest ? it->second.alto_guest : it->second.imagen.alto;
++    if (rw == pitch_destino && rh >= alto_destino && dy + uint32_t(y1 - y0) <= rh) {
++      alto_textura = rh;
++    }
++  }
+   const float escala_z =
+       (pitch == 1280 && pitch_destino == 1280) ? escala_resolucion_
+       : (pitch == 880 && (pitch_destino == 880 || pitch_destino == 896)) ? escala_sombras_
+                                                                          : 1.0f;
++  if (y0 > 0) {
++    const uint32_t alto_prof_guest =
++        escala_z < 1.0f ? uint32_t(std::lround(float(profundidad->alto) / escala_z)) : profundidad->alto;
++    if (alto_textura < uint32_t(y1) || uint32_t(y0) + alto_textura == alto_prof_guest) {
++      alto_textura = uint32_t(y0) + alto_textura;
++    }
++  }
++  // Its width as for color (the pitch is padded to 32 texels; see Copiar).
++  const uint32_t ancho_resolve = uint32_t(x1 - x0);
++  const uint32_t ancho_textura = AnchoResuelta(base, x0, ancho_resolve, pitch_destino, alto_textura);
+   const uint32_t tex_w = escala_z < 1.0f ? EscalarTam(ancho_textura, escala_z) : ancho_textura;
+-  const uint32_t tex_h = escala_z < 1.0f ? EscalarTam(alto_destino, escala_z) : alto_destino;
++  const uint32_t tex_h = escala_z < 1.0f ? EscalarTam(alto_textura, escala_z) : alto_textura;
+   if (escala_z < 1.0f) {
+     x0 = int32_t(EscalarCoord(uint32_t(std::max(x0, 0)), escala_z));
+     y0 = int32_t(EscalarCoord(uint32_t(std::max(y0, 0)), escala_z));
+@@ -1904,7 +1936,7 @@ void RenderDk::CopiarProfundidad(const RegistrosCopia& reg, uint32_t pitch, bool
+     return;
+   }
+   resuelta->ancho_guest = ancho_textura;
+-  resuelta->alto_guest = alto_destino;
++  resuelta->alto_guest = alto_textura;
+   const uint32_t ancho = std::min({uint32_t(x1 - x0), profundidad->ancho - uint32_t(x0), resuelta->imagen.ancho - dx});
+   const uint32_t alto = std::min({uint32_t(y1 - y0), profundidad->alto - uint32_t(y0), resuelta->imagen.alto - dy});
+   if (!ancho || !alto || uint32_t(x0) >= profundidad->ancho || uint32_t(y0) >= profundidad->alto ||

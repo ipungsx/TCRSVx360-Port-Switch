@@ -44,7 +44,7 @@ target_include_directories(r6v PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../shaders
     ${REXSDK_DIR}/thirdparty/xxHash)
 
-set(R6V_VERSION "0.1.6")
+set(R6V_VERSION "0.1.7")
 if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch" OR NINTENDO_SWITCH OR DEFINED DEVKITPRO)
     target_compile_options(r6v PRIVATE -fno-math-errno -fno-trapping-math)
 endif()
