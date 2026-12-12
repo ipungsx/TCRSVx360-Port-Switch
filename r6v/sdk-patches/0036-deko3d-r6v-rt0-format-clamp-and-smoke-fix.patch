@@ -1,0 +1,147 @@
+diff --git a/include/rex/ui/deko3d/glsl.h b/include/rex/ui/deko3d/glsl.h
+index c3b6123..d83f6c2 100644
+--- a/include/rex/ui/deko3d/glsl.h
++++ b/include/rex/ui/deko3d/glsl.h
+@@ -21,7 +21,7 @@ namespace rex::deko3d {
+ 
+ // Raise it when the GLSL this writes changes for the same input: it is part of the DKSH cache id
+ // (rex/ui/deko3d/cache_dksh.h), and a cache made with another revision must not be loaded.
+-inline constexpr uint32_t kRevisionGlsl = 1;
++inline constexpr uint32_t kRevisionGlsl = 2;
+ 
+ // deko3d's limits per stage (uam's README): UBO and texture bindings.
+ inline constexpr uint32_t kMaxUbos = 16;
+diff --git a/src/ui/deko3d/glsl.cpp b/src/ui/deko3d/glsl.cpp
+index aed5d72..a7fc63b 100644
+--- a/src/ui/deko3d/glsl.cpp
++++ b/src/ui/deko3d/glsl.cpp
+@@ -115,6 +115,64 @@ bool QuitarSalidas(std::string& glsl, uint32_t quitar, std::string& error) {
+   return true;
+ }
+ 
++// Clamp target 0 fragment output to [v[0], v[1]] from UBO 2 (g_UboCompartidas).
++// Needed because k_2_10_10_10_FLOAT (unsigned 7e3 RGB, 2-bit UNORM alpha) is backed by signed RGBA16F on deko3d;
++// without pre-blend clamping, alpha > 1 or negative RGB causes sign flips during SrcAlpha/InvSrcAlpha blending.
++void AcotarSalidaColor0(std::string& glsl, uint32_t& ubos) {
++  const std::string prefijo = "\nlayout(location = 0) out vec4 ";
++  const size_t decl = glsl.find(prefijo);
++  if (decl == std::string::npos) {
++    return;
++  }
++  const size_t inicio_nombre = decl + prefijo.size();
++  const size_t fin_nombre = glsl.find(';', inicio_nombre);
++  if (fin_nombre == std::string::npos) {
++    return;
++  }
++  const std::string nombre = glsl.substr(inicio_nombre, fin_nombre - inicio_nombre);
++  if (nombre.empty() || nombre.find(' ') != std::string::npos || nombre.find('(') != std::string::npos) {
++    return;
++  }
++  const size_t main_pos = glsl.find("void main()");
++  if (main_pos == std::string::npos) {
++    return;
++  }
++  const std::string asignacion = nombre + " = ";
++  if (glsl.find(asignacion, main_pos) == std::string::npos) {
++    return;
++  }
++  std::string ubo = "g_UboCompartidas";
++  if (glsl.find(ubo) == std::string::npos) {
++    if (ubos & (1u << 2)) {
++      return;
++    }
++    const std::string bloque =
++        "\nlayout(binding = 2, std140) uniform _RexRtClamp\n{\n    vec4 v[2];\n} _rex_rt_clamp;\n";
++    glsl.insert(decl, bloque);
++    ubos |= 1u << 2;
++    ubo = "_rex_rt_clamp";
++  }
++  size_t pos = glsl.find("void main()");
++  while ((pos = glsl.find(asignacion, pos)) != std::string::npos) {
++    if (pos > 0) {
++      const char prev = glsl[pos - 1];
++      if (std::isalnum(static_cast<unsigned char>(prev)) || prev == '_') {
++        pos += asignacion.size();
++        continue;
++      }
++    }
++    const size_t rhs = pos + asignacion.size();
++    const size_t semi = glsl.find(';', rhs);
++    if (semi == std::string::npos) {
++      break;
++    }
++    const std::string expr = glsl.substr(rhs, semi - rhs);
++    const std::string reemplazo = "clamp(" + expr + ", " + ubo + ".v[0], " + ubo + ".v[1])";
++    glsl.replace(rhs, semi - rhs, reemplazo);
++    pos = rhs + reemplazo.size() + 1;
++  }
++}
++
+ }  // namespace
+ 
+ uint32_t MascaraEspecializacion(std::span<const uint32_t> espirv) {
+@@ -275,6 +333,9 @@ GlslDeko SpirvAGlsl(std::span<const uint32_t> espirv, uint32_t especializacion,
+       r.glsl.clear();
+       return r;
+     }
++    if (!r.vertices) {
++      AcotarSalidaColor0(r.glsl, r.ubos);
++    }
+   } catch (const std::exception& e) {
+     r.glsl.clear();
+     r.error = std::string("SPIRV-Cross: ") + e.what();
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index 1e2bafd..b9a367a 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -1606,6 +1606,26 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       ++dibujos_z_temprana_;
+     }
+   }
++  // Target 0 output clamp bounds (v[0] min, v[1] max in g_UboCompartidas) for fragment shaders.
++  float acote_min[4] = {-65000.0f, -65000.0f, -65000.0f, -65000.0f};
++  float acote_max[4] = {65000.0f, 65000.0f, 65000.0f, 65000.0f};
++  if (claves[0]) {
++    const uint32_t fmt0 = uint32_t(claves[0] >> 16) & 0xFu;
++    if (fmt0 == 3 || fmt0 == 12) {  // k_2_10_10_10_FLOAT: unsigned 7e3 RGB [0, 31.875], 2-bit UNORM alpha [0, 1]
++      acote_min[0] = acote_min[1] = acote_min[2] = acote_min[3] = 0.0f;
++      const uint32_t m0 = r[kMezcla[0]] & 0x1FFF1FFF;
++      const uint32_t fc0 = m0 & 0x1F, dc0 = (m0 >> 8) & 0x1F;
++      // If InvSrcColor (1 - Src.rgb) is used on a float target, clamp RGB to [0, 1] so the blend weight stays non-negative.
++      const float max_rgb = (fc0 == 5 || dc0 == 5) ? 1.0f : 31.875f;
++      acote_max[0] = acote_max[1] = acote_max[2] = max_rgb;
++      acote_max[3] = 1.0f;
++    } else if (fmt0 == 0 || fmt0 == 1 || fmt0 == 2 || fmt0 == 10) {
++      acote_min[0] = acote_min[1] = acote_min[2] = acote_min[3] = 0.0f;
++      acote_max[0] = acote_max[1] = acote_max[2] = acote_max[3] = 1.0f;
++    }
++  }
++  std::memcpy(&compartidas[0], acote_min, sizeof(acote_min));
++  std::memcpy(&compartidas[4], acote_max, sizeof(acote_max));
+   compartidas[64] = (r[kRegBooleanos] & 0xFFFF) | ((r[kRegBooleanos + 4] & 0xFFFF) << 16);
+   compartidas[65] = 0;  // g_SwappedTexcoords
+   if (!(r[gr::XE_GPU_REG_PA_SU_VTX_CNTL] & 0x1)) {  // PixelCenter::kD3DZero
+@@ -1786,10 +1806,19 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     }
+   }
+   {
+-    const float mezcla_constante[4] = {Flotante(r[gr::XE_GPU_REG_RB_BLEND_RED]),
+-                                       Flotante(r[gr::XE_GPU_REG_RB_BLEND_GREEN]),
+-                                       Flotante(r[gr::XE_GPU_REG_RB_BLEND_BLUE]),
+-                                       Flotante(r[gr::XE_GPU_REG_RB_BLEND_ALPHA])};
++    float mezcla_constante[4] = {Flotante(r[gr::XE_GPU_REG_RB_BLEND_RED]),
++                                 Flotante(r[gr::XE_GPU_REG_RB_BLEND_GREEN]),
++                                 Flotante(r[gr::XE_GPU_REG_RB_BLEND_BLUE]),
++                                 Flotante(r[gr::XE_GPU_REG_RB_BLEND_ALPHA])};
++    if (claves[0]) {
++      const uint32_t fmt0 = uint32_t(claves[0] >> 16) & 0xFu;
++      if (fmt0 == 3 || fmt0 == 12) {
++        for (int c = 0; c < 3; ++c) {
++          mezcla_constante[c] = std::isnan(mezcla_constante[c]) ? 0.0f : std::clamp(mezcla_constante[c], 0.0f, 31.875f);
++        }
++        mezcla_constante[3] = std::isnan(mezcla_constante[3]) ? 0.0f : std::clamp(mezcla_constante[3], 0.0f, 1.0f);
++      }
++    }
+     if (!g_.valido || std::memcmp(mezcla_constante, g_.mezcla_constante, sizeof(mezcla_constante)) != 0) {
+       dkCmdBufSetBlendConst(cmd, mezcla_constante[0], mezcla_constante[1], mezcla_constante[2], mezcla_constante[3]);
+       std::memcpy(g_.mezcla_constante, mezcla_constante, sizeof(mezcla_constante));
