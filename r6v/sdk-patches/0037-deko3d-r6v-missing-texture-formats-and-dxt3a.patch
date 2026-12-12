@@ -1,0 +1,138 @@
+diff --git a/src/x360/deko/texturas.cpp b/src/x360/deko/texturas.cpp
+index 9b4d174..324656e 100644
+--- a/src/x360/deko/texturas.cpp
++++ b/src/x360/deko/texturas.cpp
+@@ -65,6 +65,7 @@ constexpr uint16_t kSwizzleRRRR = 0;
+ constexpr uint16_t kSwizzleRGGG = (1 << 3) | (1 << 6) | (1 << 9);
+ constexpr uint16_t kSwizzleRGBA = (1 << 3) | (2 << 6) | (3 << 9);
+ constexpr uint16_t kSwizzleBGRA = 2 | (1 << 3) | (0 << 6) | (3 << 9);
++constexpr uint16_t kSwizzleAAAA = 3 | (3 << 3) | (3 << 6) | (3 << 9);
+ constexpr uint64_t kFotogramasSinUsoParaSoltar = 120;
+ constexpr uint32_t kDescriptoresReservados = 8;  // 0-2 empty textures, the rest free for the renderer
+ 
+@@ -117,6 +118,22 @@ DkImageFormat FormatoVistaSigno(DkImageFormat formato, uint32_t signos) {
+       default: return DkImageFormat_None;
+     }
+   }
++  if ((signos & 0x0F) == 0x05) {  // RG signed for 2-channel formats
++    switch (formato) {
++      case DkImageFormat_RG8_Unorm: return DkImageFormat_RG8_Snorm;
++      case DkImageFormat_RG16_Unorm: return DkImageFormat_RG16_Snorm;
++      case DkImageFormat_RG_BC5_Unorm: return DkImageFormat_RG_BC5_Snorm;
++      default: break;
++    }
++  }
++  if ((signos & 0x03) == 0x01) {  // R signed for 1-channel formats
++    switch (formato) {
++      case DkImageFormat_R8_Unorm: return DkImageFormat_R8_Snorm;
++      case DkImageFormat_R16_Unorm: return DkImageFormat_R16_Snorm;
++      case DkImageFormat_R_BC4_Unorm: return DkImageFormat_R_BC4_Snorm;
++      default: break;
++    }
++  }
+   if ((signos & 0x3F) == 0x3F && ((signos >> 6) == 0 || (signos >> 6) == 3)) {
+     switch (formato) {
+       case DkImageFormat_RGBA8_Unorm: return DkImageFormat_RGBA8_Unorm_sRGB;
+@@ -136,8 +153,12 @@ bool RenderDk::FormatoDe(uint32_t formato, FormatoDk& f) {
+   switch (formato) {
+     case 2:  // k_8
+     case 8:  // k_8_A
++    case 9:  // k_8_B
+       f = {DkImageFormat_R8_Unorm, 1, 1, 0, kSwizzleRRRR};
+       return true;
++    case 3:  // k_1_5_5_5
++      f = {DkImageFormat_RGB5A1_Unorm, 1, 2, 2, kSwizzleRGBA};
++      return true;
+     case 10:  // k_8_8
+       f = {DkImageFormat_RG8_Unorm, 1, 2, 2, kSwizzleRGGG};
+       return true;
+@@ -145,9 +166,13 @@ bool RenderDk::FormatoDe(uint32_t formato, FormatoDk& f) {
+       f = {DkImageFormat_RGB565_Unorm, 1, 2, 2, kSwizzleRGBA};
+       return true;
+     case 6:   // k_8_8_8_8
++    case 14:  // k_8_8_8_8_A
+     case 50:  // k_8_8_8_8_AS_16_16_16_16
+       f = {DkImageFormat_RGBA8_Unorm, 1, 4, 4, kSwizzleRGBA};
+       return true;
++    case 15:  // k_4_4_4_4
++      f = {DkImageFormat_RGBA4_Unorm, 1, 2, 2, kSwizzleRGBA};
++      return true;
+     case 7:   // k_2_10_10_10
+     case 54:  // k_2_10_10_10_AS_16_16_16_16
+       f = {DkImageFormat_RGB10A2_Unorm, 1, 4, 4, kSwizzleRGBA};
+@@ -167,6 +192,9 @@ bool RenderDk::FormatoDe(uint32_t formato, FormatoDk& f) {
+     case 49:  // k_DXN
+       f = {DkImageFormat_RG_BC5_Unorm, 4, 16, 2, kSwizzleRGGG};
+       return true;
++    case 58:  // k_DXT3A (expanded to BC2 on upload: 8B alpha + 8B 0xFF color, read from A)
++      f = {DkImageFormat_RGBA_BC2, 4, 8, 2, kSwizzleAAAA};
++      return true;
+     case 59:  // k_DXT5A
+       f = {DkImageFormat_R_BC4_Unorm, 4, 8, 2, kSwizzleRRRR};
+       return true;
+@@ -179,12 +207,15 @@ bool RenderDk::FormatoDe(uint32_t formato, FormatoDk& f) {
+     case 26:  // k_16_16_16_16
+       f = {DkImageFormat_RGBA16_Unorm, 1, 8, 2, kSwizzleRGBA};
+       return true;
++    case 27:  // k_16_EXPAND
+     case 30:  // k_16_FLOAT
+       f = {DkImageFormat_R16_Float, 1, 2, 2, kSwizzleRRRR};
+       return true;
++    case 28:  // k_16_16_EXPAND
+     case 31:  // k_16_16_FLOAT
+       f = {DkImageFormat_RG16_Float, 1, 4, 2, kSwizzleRGGG};
+       return true;
++    case 29:  // k_16_16_16_16_EXPAND
+     case 32:  // k_16_16_16_16_FLOAT
+       f = {DkImageFormat_RGBA16_Float, 1, 8, 2, kSwizzleRGBA};
+       return true;
+@@ -1115,13 +1146,26 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+   }
+   // To the upload ring (it may move on to the next slot: the copies and the descriptors go with the slot they were
+   // recorded in, and this texture's draws come after).
+-  const deko::Subida subida = Reservar(uint32_t(bytes_datos), 256);
++  const bool expandir_dxt3a = (formato == 58);
++  const uint64_t bytes_subida = expandir_dxt3a ? bytes_datos * 2 : bytes_datos;
++  const deko::Subida subida = Reservar(uint32_t(bytes_subida), 256);
+   if (!subida) {
+     Avisar(13, "textura mayor que el anillo de subida");
+     return textura.con_contenido ? ranura : VaciaDe(tipo_shader);
+   }
+-  std::memcpy(subida.cpu, temporal_.data(), bytes_datos);
++  if (expandir_dxt3a) {
++    const uint8_t* src = temporal_.data();
++    uint8_t* dst = static_cast<uint8_t*>(subida.cpu);
++    const uint64_t bloques = bytes_datos / 8;
++    for (uint64_t b = 0; b < bloques; ++b) {
++      std::memcpy(dst + b * 16, src + b * 8, 8);
++      std::memset(dst + b * 16 + 8, 0xFF, 8);
++    }
++  } else {
++    std::memcpy(subida.cpu, temporal_.data(), bytes_datos);
++  }
+   DkCmdBuf previos = nucleo_.ComandosPrevios();
++  const uint32_t bytes_bloque_host = expandir_dxt3a ? 16u : tf.bytes;
+   for (uint32_t n = 0; n < img.niveles; ++n) {
+     const uint32_t bx_host = (std::max(img.ancho >> n, 1u) + tf.bloque - 1) / tf.bloque;
+     const uint32_t by_host = (std::max(img.alto >> n, 1u) + tf.bloque - 1) / tf.bloque;
+@@ -1129,8 +1173,9 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+     dkImageViewDefaults(&vista, &img.imagen);
+     vista.mipLevelOffset = uint8_t(n);
+     // Layers (cube faces, 3D slices) by the rectangle's z; rows and layers in bytes of the upload.
+-    const uint32_t fila = bx_host * tf.bytes;
+-    const DkCopyBuf origen = {subida.gpu + desplazamiento_nivel[n], fila, fila * by_host};
++    const uint32_t fila = bx_host * bytes_bloque_host;
++    const uint64_t desp_host = expandir_dxt3a ? desplazamiento_nivel[n] * 2 : desplazamiento_nivel[n];
++    const DkCopyBuf origen = {subida.gpu + desp_host, fila, fila * by_host};
+     const DkImageRect rect = {0, 0, 0, std::max(img.ancho >> n, 1u), std::max(img.alto >> n, 1u),
+                               volumen ? fondo : capas};
+     dkCmdBufCopyBufferToImage(previos, &origen, &vista, &rect, 0);
+@@ -1139,7 +1184,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+   textura.intervalo = 1;
+   textura.siguiente = fotograma_ + 1;
+   ++texturas_subidas_;
+-  bytes_subidos_ += bytes_datos;
++  bytes_subidos_ += bytes_subida;
+   return listo();
+ }
+ 
