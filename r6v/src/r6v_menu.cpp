@@ -47,6 +47,7 @@ REXCVAR_DECLARE(bool, r6v_oclusion_real);              // r6v_gpu.cpp
 REXCVAR_DECLARE(int32_t, r6v_distancia_render);        // r6v_gpu.cpp
 REXCVAR_DECLARE(bool, r6v_sombras_mitad);              // r6v_gpu.cpp
 REXCVAR_DECLARE(bool, r6v_bloom);                      // r6v_gpu.cpp
+REXCVAR_DECLARE(bool, r6v_efectos_sangre);             // r6v_gpu.cpp
 #endif
 REXCVAR_DECLARE(double, input_vibracion_fuerza);        // sdk/src/input/switch/switch_input_driver.cpp
 REXCVAR_DECLARE(bool, switch_contador_fps);              // sdk/src/input/switch/switch_input_driver.cpp
@@ -137,6 +138,9 @@ std::vector<Fila>& Filas() {
     f.push_back({"BLOOM / GLARE", "r6v_bloom", {"OFF", "ON"}, {"false", "true"},
                  [] { return size_t(REXCVAR_GET(r6v_bloom)); },
                  [](size_t i) { REXCVAR_SET(r6v_bloom, i == 1); }, false});
+    f.push_back({"BLOOD EFFECTS", "r6v_efectos_sangre", {"OFF", "ON"}, {"false", "true"},
+                 [] { return size_t(REXCVAR_GET(r6v_efectos_sangre)); },
+                 [](size_t i) { REXCVAR_SET(r6v_efectos_sangre, i == 1); }, false});
     f.push_back({"RENDER DISTANCE", "r6v_distancia_render", {"100%", "85%", "70%", "55%", "40%"},
                  {"100", "85", "70", "55", "40"},
                  [] { return Cercano({100, 85, 70, 55, 40}, REXCVAR_GET(r6v_distancia_render)); },

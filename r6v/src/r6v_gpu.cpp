@@ -171,6 +171,8 @@ REXCVAR_DEFINE_BOOL(r6v_sombras_mitad, false, "R6V",
                     "Update 880x880 shadow map at half rate (every 2nd frame) to reduce CPU and GPU load");
 REXCVAR_DEFINE_BOOL(r6v_bloom, true, "R6V",
                     "HDR bloom and yellow glare passes (options menu). false = disabled for cleaner image and less GPU load");
+REXCVAR_DEFINE_BOOL(r6v_efectos_sangre, false, "R6V",
+                    "Blood stains and distortion impact effects (options menu). false = skipped");
 #endif
 
 #if defined(__SWITCH__)
@@ -805,6 +807,7 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
         luz_volumetrica_ = REXCVAR_GET(r6v_luz_volumetrica);
         grano_pelicula_ = REXCVAR_GET(r6v_grano_pelicula);
         bloom_ = REXCVAR_GET(r6v_bloom);
+        efectos_sangre_ = REXCVAR_GET(r6v_efectos_sangre);
 #endif
         FlushDeferredClears(false);
         if (destinos_ && !pending_queries_.empty()) {
@@ -1500,6 +1503,10 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       ++skipped_by_mode_;
       return;
     }
+    if (opcion == kOpcionSangre && !efectos_sangre_) {
+      ++skipped_by_mode_;
+      return;
+    }
     std::array<uint32_t, 4> grano{};
     const bool sin_grano = opcion == kOpcionGrano && !grano_pelicula_;
     if (sin_grano) {
@@ -1981,7 +1988,7 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
   // One line per draw of a traced light frame: what it draws with and what became of it.
   // Which options-menu setting a pixel shader belongs to, by the constant and sampler names in its container:
   // the composite pass (FilmGrain, PS constant c1 = 0x4404) and the volumetric light's slices and box.
-  static constexpr uint8_t kOpcionGrano = 1, kOpcionLuzVolumetrica = 2;
+  static constexpr uint8_t kOpcionGrano = 1, kOpcionLuzVolumetrica = 2, kOpcionSangre = 3;
   static constexpr uint32_t kRegGrano = 0x4404;
   std::unordered_map<const void*, uint8_t> clase_opcion_;
   uint8_t ClaseOpcion(const rex::x360::EntradaShader* ps) {
@@ -1995,6 +2002,9 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
       } else if (texto.find("sSliceMapSampler") != std::string_view::npos ||
                  texto.find("sVLDepthMapSampler") != std::string_view::npos) {
         clase = kOpcionLuzVolumetrica;
+      } else if (texto.find("BloodStainTexture") != std::string_view::npos ||
+                 texto.find("DistortionDepthTexture") != std::string_view::npos) {
+        clase = kOpcionSangre;
       }
     }
     clase_opcion_.emplace(ps, clase);
@@ -2399,6 +2409,7 @@ class RingGraphicsSystem final : public rex::system::IGraphicsSystem {
   bool luz_volumetrica_ = true;
   bool grano_pelicula_ = true;
   bool bloom_ = true;
+  bool efectos_sangre_ = false;
 
   std::atomic<uint32_t> callback_{0};
   std::atomic<uint32_t> callback_data_{0};
